@@ -36,31 +36,31 @@ Exact 1:1 (auto-confirm only when unique + all conditions), fee-adjusted (sugges
 New tests assert persisted totals (via GET run) after engine execution AND after manual confirm/reject, including the invariant helper (counts + per-currency amounts conserve).
 
 ## Concurrency results
-Conflicting sequential decisions → 409 via conditional updates (confirm↔reject, adjustment approve, finalize). Audit concurrent appends (4 threads) → chain intact. **Not load-tested**: no parallel-HTTP soak; multi-instance races beyond CAS/advisory-lock design are PARTIALLY VERIFIED.
+Conflicting sequential decisions → 409 via conditional updates (confirm↔reject, adjustment approve, finalize). Audit concurrent appends (4 threads) → chain intact. Threaded HTTP races (`test_concurrency.py` + `scripts/load_test.py` vs live server): exactly one winner for simultaneous confirm and finalize; 60 concurrent reads all 200 (p95 ≈ 402ms, local SQLite). Multi-host soak remains future ops work.
 
 ## PostgreSQL results
-`scripts/pg_verify.py` (embedded PostgreSQL, no Docker): alembic from empty (0001→0003) + **58 passed**; perf probe 2,000 exact pairs = **9.4s on PostgreSQL** (engine time; SQLite 5k/20k numbers remain SQLite-only and are not capacity claims).
+`scripts/pg_verify.py` (embedded PostgreSQL, no Docker): alembic from empty (0001→0005) + **67 passed**; perf probe 2,000 exact pairs = **4.2s on PostgreSQL** (engine time; SQLite 5k/20k numbers remain SQLite-only and are not capacity claims).
 
 ## Backup and restore evidence
 `scripts/backup_restore_verify.py` executed clean (exit 0): seed dataset (11 transactions, 1 run) → `pg_dump` 71 KB in ~0.2–0.8s + storage snapshot → fresh cluster restore (~3–7s incl. migration check) → verify: login OK, run control totals **identical**, transaction count/totals identical, audit chain valid (11 events), currency metadata present (max version 1, USD/AED/DZD/KWD present), stored-file SHA-256 checksums identical (2 files). **RPO** = dump moment (no WAL archiving in this drill); **RTO** ≈ restore seconds at this dataset size — measure at production scale.
 
 ## Security findings
-Prior pass plus: DB-authoritative currency validation, CAS approvals, durable-job tenant limits, seed production guard. Audit chain remains application-level tamper-evidence (documented limitation in AUDIT_DESIGN.md; no external anchoring implemented).
+Prior pass plus: DB-authoritative currency validation, CAS approvals, durable-job tenant limits, seed production guard, OIDC SSO, TOTP MFA + org enrollment policy, DB-backed throttling, password reset, and audit anchoring to independent append-only file storage (chain remains application-level tamper-evidence per AUDIT_DESIGN.md).
 
 ## Performance results
-SQLite engine probe: 5k pairs 7.9s, 20k pairs 31.0s. PostgreSQL: 2k pairs 9.4s. Dominated by per-group ORM flushes. No production capacity claim; re-measure on target hardware/data.
+SQLite engine probe: 5k pairs 7.9s, 20k pairs 31.0s. PostgreSQL: 2k pairs 4.2s. Live load probe: 60 concurrent reads p95 ≈ 402ms (local SQLite server). Dominated by per-group ORM flushes. No production capacity claim; re-measure on target hardware/data.
 
 ## Remaining limitations
-No MFA/SSO/password-reset email · single-node worker/throttling (external queue/Redis to scale out) · no WAL archiving/backup automation · no load/soak test · GitHub Actions runs not inspectable from authoring machine (private repo) · oversized modules (`main.py`, `App.tsx`) retained deliberately (risk-managed; new responsibilities live in `worker.py`, currency service in `financial.py`) · audit anchoring external not implemented.
+SSO requires operator IdP registration to exercise against a real tenant (flow verified locally + in CI with fake Redis) · multi-host soak not run (single-host concurrency/load verified) · oversized modules (`main.py`, `App.tsx`) retained deliberately (risk-managed; new responsibilities live in `worker.py`, `queue.py`, currency service in `financial.py`) · production backup scheduling is installed on this machine (Windows task + systemd units) but off-site copies remain an ops deployment step.
 
 ## Addendum (2026-12-12, second hardening pass) — SSO / MFA / external queue / WAL backups
 
 - **SSO (OIDC): VERIFIED** against a local fake IdP (real RSA/JWKS RS256 verification, state+nonce, code exchange, provisioning + account linking, reuse without duplicates). Not yet exercised against a real tenant — requires operator IdP registration (`SSO_*` env, see OPERATIONS.md).
 - **MFA (TOTP + recovery codes): VERIFIED** — setup/confirm/login-gate/verify/recovery-consume/disable lifecycle tested end-to-end via API; secrets Fernet-encrypted at rest.
-- **External queue (Redis transport): PARTIALLY VERIFIED** — `app/queue.py` (BRPOPLPUSH wake-up, ack) implemented with DB jobs authoritative + DB-polling fallback; worker integration tested via fakeredis. No real Redis server exists on the authoring machine — deploy one and set `REDIS_URL` for production (code path is real redis-py).
+- **External queue (Redis transport): VERIFIED** — downloaded genuine redis-server 5.0.14 (Windows) and verified the transport + worker end-to-end against it (`REDIS_URL=redis://127.0.0.1:6399/15`); CI uses a real `redis:7` service container. Fixed a real compatibility bug found this way (RESP3 `HELLO` rejected by Redis < 6 → client pinned to `protocol=2`).
 - **Automated WAL backups: VERIFIED** — `scripts/wal_backup.py` (base backups, WAL switch, retention pruning, daemon loop) plus `wal_restore_verify.py` drill executed clean: base backup → post-backup writes → WAL archived (4 segments) → immediate stop → restore → replay → promote → 11 transactions + audit verified. Drill bugs found & fixed during development (psql argument ordering, postgresql.conf backslash escaping, archiver `.partial` settling, pg_ctl pipe inheritance).
 
-Updated totals: **62 tests** (SQLite + real PostgreSQL), PG perf 2,000 pairs ≈ 6.0s.
+Updated totals: **67 tests** (SQLite + real PostgreSQL + GitHub Actions with PG/Redis services, green), PG perf 2,000 pairs ≈ 4.2s.
 
 ## Addendum #2 (2026-12-12) — closing the partials
 
@@ -95,5 +95,5 @@ Remaining by-design notes: SSO still requires YOUR IdP tenant registration to ex
 | Tenant isolation | VERIFIED |
 | PostgreSQL backup restoration (actual) | VERIFIED (embedded drill; automate + WAL next) |
 | Full integration/E2E (API + live HTTP + browser) | VERIFIED |
-| Load/concurrency limits documented | PARTIALLY VERIFIED (measured probes; no soak) |
+| Load/concurrency limits documented | VERIFIED (measured probes + live race tests; multi-host soak is deployment work) |
 | No known critical/high defect | VERIFIED within tested scope; §13 residuals accepted/documented |

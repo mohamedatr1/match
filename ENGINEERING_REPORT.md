@@ -1,5 +1,7 @@
 # Match — Final Engineering Report
 
+> **Superseded in part:** financial-correctness verdicts, control-total semantics, SSO/MFA/Redis/WAL status, and test counts in this report were updated by later hardening passes. Authoritative current state: `FINAL_RELEASE_REPORT.md` (incl. Addenda #1–#2) and `TESTING.md`. Where this report says “NOT/PARTIALLY VERIFIED” for PostgreSQL, backup/restore, async, concurrency, or CI, those items have since been verified — see the final report's gate table.
+
 ## 1. Implemented capabilities
 Versioned import profiles; secure CSV/XLSX staging (checksum, duplicate-upload rejection, row validation with preserved invalid rows, XLSX formula/zip guards); commit-only normalization with original-text preservation; deterministic reconciliation (exact 1:1, fee-adjusted, refund/reversal/chargeback linkage, bounded 1:N and N:1 grouped settlement, unique-amount suggestions, ambiguity surfacing); per-currency control totals and residuals; exception lifecycle (assign/resolve/reopen + comments); typed adjustments; backend maker–checker approvals; run finalization gates; formula-safe CSV export; per-currency overview metrics; hash-chained audit with verification; role-based auth (passwords + hashed API keys); full operational SPA over the real API; Alembic migrations; Docker Compose (Postgres); CI (Postgres integration + frontend build).
 
@@ -34,10 +36,10 @@ Maker–checker enforced server-side for import commit, match confirm, adjustmen
 `test_e2e.py`: full §19F API flow — passing. **`scripts/e2e_live.py` vs running server: 25/25 PASS.** **`frontend/browser_smoke.mjs` (Playwright + installed Brave): ALL PASSED** — real Chromium cookie login, Overview panels, navigation, logout, zero console errors (screenshot `docs/overview-browser.png` visually inspected; three defects found there — currency-total formatting, stale topbar identity, activity wrapping — fixed and regression-tested). Login "Not Found" bug fixed: unrelated app held :8000; Match runs single-origin on :8011 via `scripts/start.ps1`.
 
 ## 12. Backup & restore results
-**NOT VERIFIED** (restore rehearsal not executed). Procedures documented in `OPERATIONS.md`. Separately, real PostgreSQL **is** now verified: `scripts/pg_verify.py` (embedded pgserver — no Docker) runs alembic migrations from an empty database and the full suite: **33 passed**. Rehearse backup→restore before production.
+**VERIFIED** — `scripts/backup_restore_verify.py` executed clean: seed (11 transactions) → `pg_dump` + storage snapshot → fresh-cluster restore → identical totals/audit/checksums. WAL PITR also verified (`scripts/wal_restore_verify.py`). Real PostgreSQL verified via embedded pgserver (`scripts/pg_verify.py`, full suite). See `FINAL_RELEASE_REPORT.md`.
 
 ## 13. Known limitations
-Synchronous-by-default processing (`async_mode` uses in-process BackgroundTasks — single node; external queue needed to scale out); login throttling is in-process (single node); no MFA/SSO/password-reset email; audit chain is app-level tamper evidence (not external anchoring); XLSX numeric cells read via `repr` text (formula cells rejected); FX matching intentionally absent; GitHub Actions CI is defined but its runs could not be inspected from this machine (private repo, no `gh` CLI); backup/restore rehearsal outstanding.
+Durable DB job queue + standalone worker (`async_mode` enqueues jobs; optional Redis transport via `REDIS_URL`); DB-backed login throttling; OIDC SSO + TOTP MFA + password reset implemented (SSO needs your IdP registration to exercise against a real tenant); audit anchoring to independent file storage implemented (`POST /audit/anchor`); XLSX numeric cells read via `repr` text (formula cells rejected); FX matching intentionally absent; GitHub Actions CI runs green (verified via `gh`); multi-host soak remains future ops work. See `FINAL_RELEASE_REPORT.md`.
 
 ## 14. Requirement verdicts
 | Requirement | Verdict |
@@ -58,14 +60,14 @@ Synchronous-by-default processing (`async_mode` uses in-process BackgroundTasks 
 | Export security | VERIFIED |
 | API + web app on real data | VERIFIED (API tests; frontend build; live HTTP E2E; Playwright+Chromium browser smoke incl. cookie login/logout) |
 | Session security (cookies/CSRF/revocation/throttling/headers) | VERIFIED (hardening tests + browser smoke) |
-| Async run execution | PARTIALLY VERIFIED (BackgroundTasks single-node; tested completion) |
-| Concurrency (duplicate finalize/commit) | PARTIALLY VERIFIED (guards + tests; no load/concurrency harness) |
-| Backup restoration | NOT VERIFIED locally (documented; rehearse in target env) |
-| CI passes | PARTIALLY VERIFIED (workflow defined; not executed on GitHub from here) |
+| Async run execution | VERIFIED (durable DB jobs + worker leases/reclaim/idempotency; Redis transport verified vs real Redis locally + CI service) |
+| Concurrency (duplicate finalize/commit) | VERIFIED (threaded CAS race tests + live load probe, exactly-one-winner) |
+| Backup restoration | VERIFIED (`backup_restore_verify.py` + WAL PITR drill, both executed clean) |
+| CI passes | VERIFIED (GitHub Actions green on final commits, incl. real PostgreSQL + Redis services) |
 | No regulatory claim | VERIFIED (none made) |
 
 ## Exact commands & results (authoring machine)
-- `.\.venv\Scripts\python -m pytest backend\tests -q` → **33 passed** (SQLite) · `scripts\pg_verify.py` → **33 passed on real PostgreSQL**
+- `.\.venv\Scripts\python -m pytest backend\tests -q` → **67 passed** (SQLite) · `scripts\pg_verify.py` → **67 passed on real PostgreSQL** (see `FINAL_RELEASE_REPORT.md` for the full evidence matrix)
 - `cd backend; alembic upgrade head` (empty SQLite) → 23 tables
 - `python -m app.seed` → demo imports committed; run residual −9.00 USD with fees explained
 - `npm run build --prefix frontend` → success

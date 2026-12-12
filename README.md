@@ -44,8 +44,10 @@ docker compose up --build
 ## Tests
 
 ```powershell
-.\.venv\Scripts\python -m pytest backend\tests -q        # 33 tests (SQLite)
-.\.venv\Scripts\python scripts\pg_verify.py                # 33 tests on real PostgreSQL (embedded, no Docker)
+.\.venv\Scripts\python -m pytest backend\tests -q        # 67 tests (SQLite)
+.\.venv\Scripts\python scripts\pg_verify.py                # 67 tests on real PostgreSQL (embedded, no Docker) + PG perf
+.\.venv\Scripts\python scripts\load_test.py                # concurrent reads + confirm/finalize race invariants (live server)
+.\.venv\Scripts\python scripts\wal_restore_verify.py       # WAL point-in-time recovery drill (base backup + replay)
 npm run build --prefix frontend                            # type-check + production build
 node frontend\browser_smoke.mjs                            # Playwright browser smoke (installed Chromium-family)
 .\.venv\Scripts\python scripts\e2e_live.py                 # 25 live HTTP checks against the RUNNING server (:8011)

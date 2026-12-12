@@ -13,11 +13,11 @@
 | 9 | Web application | ✅ Done (React/TS, real API data, all 17 areas as sections; Haze-style theme) |
 | 10 | Reports, exports, metrics | ✅ Done (overview per-currency totals; formula-safe CSV export; real-data charts) |
 | 11 | Security hardening, adversarial + concurrency tests, perf | ✅ Cookie+CSRF auth, token revocation, login throttling, security headers, audit advisory lock + unique seq, prod-secret fail-fast (all tested); perf measured |
-| 12 | E2E verification, backup/restore, final review | ✅ API E2E + live HTTP E2E 25/25 + Playwright browser smoke; ✅ real PostgreSQL via embedded pgserver (33/33, migrations from empty); ⚠️ backup/restore documented, rehearsal not executed |
+| 12 | E2E verification, backup/restore, final review | ✅ API E2E + live HTTP E2E 25/25 + Playwright browser smoke; ✅ real PostgreSQL (67/67, migrations from empty); ✅ backup→restore and WAL PITR drills executed clean; ✅ GitHub Actions green |
 
 ## Verification evidence (this machine, 2026-12-12)
 
-- `python -m pytest backend/tests -q` → **33 passed** (SQLite); `python scripts/pg_verify.py` → **33 passed on real PostgreSQL** (embedded pgserver, alembic from empty)
+- `python -m pytest backend/tests -q` → **67 passed** (SQLite); `python scripts/pg_verify.py` → **67 passed on real PostgreSQL** (embedded pgserver, alembic from empty) + PG perf; GitHub Actions green (PG + Redis services)
 - `alembic upgrade head` from empty DB → 23 tables created
 - `python -m app.seed` → synthetic demo runs end-to-end (6/5/2 rows; residual −9.00 USD explained by fees)
 - `npm run build` (frontend) → passes (tsc + vite)
