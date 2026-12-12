@@ -84,6 +84,13 @@ button.ghost { border: 0; background: transparent; color: var(--accent-dark); fo
 .queue-row:hover { background: #f8fbfa; }
 .queue-count { font-weight: 700; font-variant-numeric: tabular-nums; background: var(--surface2);
   border-radius: 8px; padding: 1px 9px; font-size: 13px; }
+.step-label { display: flex; align-items: center; gap: 10px; }
+.step-dot { width: 22px; height: 22px; border-radius: 50%; border: 1px solid var(--border); background: var(--surface2);
+  color: var(--muted); display: grid; place-items: center; font-size: 11.5px; font-weight: 700; flex: none; }
+.step-dot.done { background: var(--accent); border-color: var(--accent); color: #fff; }
+.activity-row { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
+.activity-row:last-child { border-bottom: 0; }
 
 table { border-collapse: collapse; width: 100%; }
 th, td { border-bottom: 1px solid var(--border); padding: 8px 10px; text-align: left; vertical-align: top; }

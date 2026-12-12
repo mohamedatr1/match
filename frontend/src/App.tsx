@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import {
-  ArrowRightLeft, BadgeCheck, Bell, Database, FileUp, LayoutGrid, LogOut,
+  ArrowRightLeft, BadgeCheck, Bell, Check, Database, FileUp, LayoutGrid, LogOut,
   Scale, ScrollText, Search, Settings as SettingsIcon, SlidersHorizontal, TriangleAlert,
   type LucideIcon,
 } from "lucide-react";
@@ -175,12 +175,24 @@ const loadOrFail = async (fail: (e: any) => void, fn: () => Promise<any>) => { t
 
 function Overview({ fail, goto }: any) {
   const { data, loading } = useLoad<any>(async () => api.get("/api/v1/reports/overview"));
+  const [imports, setImports] = useState<any[]>([]);
+  const [activity, setActivity] = useState<any[]>([]);
+  const [exceptions, setExceptions] = useState<any[]>([]);
+  const [accounts, setAccounts] = useState<any[]>([]);
   useEffect(() => { if (!data && !loading) loadOrFail(fail, async () => api.get("/api/v1/reports/overview")); }, []); // eslint-disable-line
+  useEffect(() => {
+    api.get("/api/v1/imports?size=100").then((r) => setImports(r.items || [])).catch(() => {});
+    api.get("/api/v1/audit?page=1&size=8").then((r) => setActivity(r.items || [])).catch(() => {});
+    api.get("/api/v1/exceptions?size=200").then((r) => setExceptions(r.items || [])).catch(() => {});
+    api.get("/api/v1/accounts").then((r) => setAccounts(r || [])).catch(() => {});
+  }, []);
   if (!data) return <p className="muted">Loading…</p>;
   const totals = data.totals_by_currency || {};
   const runs = data.recent_runs || [];
   const fmtDate = (iso: string | null) =>
     iso ? new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : "—";
+  const fmtTime = (iso: string | null) =>
+    iso ? new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "—";
   const kpis = [
     { label: "Transactions", value: data.total_transactions, icon: ArrowRightLeft, target: "transactions" as Section },
     { label: "Import batches", value: data.import_batches, icon: FileUp, target: "imports" as Section },
@@ -194,6 +206,19 @@ function Overview({ fail, goto }: any) {
     { label: "Adjustments awaiting approval", count: data.pending_adjustments, target: "approvals" as Section },
   ];
   const allClear = queue.every((q) => !q.count);
+  const runTotals = runs.reduce((acc: any, r: any) => ({
+    matched: acc.matched + (r.matched_left_count || 0),
+    unmatched: acc.unmatched + (r.unmatched_left_count || 0),
+  }), { matched: 0, unmatched: 0 });
+  const excByType = Object.entries(exceptions.reduce((acc: Record<string, number>, e: any) => {
+    acc[e.type] = (acc[e.type] || 0) + 1; return acc;
+  }, {})).sort((a: any, b: any) => b[1] - a[1]).slice(0, 6);
+  const steps = [
+    { label: "Create an account and import profile", done: accounts.length > 0, target: "sources" as Section },
+    { label: "Import a file", done: imports.length > 0, target: "imports" as Section },
+    { label: "Commit the batch", done: data.total_transactions > 0, target: "imports" as Section },
+    { label: "Run your first reconciliation", done: runs.length > 0, target: "runs" as Section },
+  ];
   return (<>
     <div className="metrics">
       {kpis.map((k) => {
@@ -206,25 +231,62 @@ function Overview({ fail, goto }: any) {
         );
       })}
     </div>
-    <div className="overview-grid">
+    {data.total_transactions === 0 && (
       <div className="card">
-        <div className="card-head"><h2>Recent runs</h2>
-          <button className="small ghost" onClick={() => goto("runs")}>View all</button></div>
-        {runs.length === 0 ? <p className="muted">No runs yet.</p> : (
-          <table>
-            <thead><tr><th>Date</th><th>Status</th><th className="num">Matched</th><th className="num">Residual</th></tr></thead>
-            <tbody>
-              {runs.map((r: any) => (
-                <tr key={r.id} title={r.id}>
-                  <td>{fmtDate(r.created_at)}</td>
-                  <td><span className={pillClass(r.status)}>{r.status}</span></td>
-                  <td className="num">{r.matched_left_count ?? "—"}/{r.left_count ?? "—"}</td>
-                  <td className="num evidence">{fmtEv(r.control_totals?.residual_by_currency)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
+        <h2 style={{ marginTop: 0 }}>Getting started</h2>
+        {steps.map((s, i) => (
+          <button key={s.label} className="queue-row" onClick={() => goto(s.target)}>
+            <span className="step-label">
+              <span className={s.done ? "step-dot done" : "step-dot"}>{s.done ? <Check size={12} strokeWidth={2.4} /> : i + 1}</span>
+              <span className={s.done ? "muted" : undefined}>{s.label}</span>
+            </span>
+          </button>
+        ))}
+      </div>
+    )}
+    <div className="overview-grid">
+      <div>
+        <div className="card">
+          <div className="card-head"><h2>Recent runs</h2>
+            <button className="small ghost" onClick={() => goto("runs")}>View all</button></div>
+          {runs.length === 0 ? <p className="muted">No runs yet.</p> : (<>
+            <table>
+              <thead><tr><th>Date</th><th>Status</th><th className="num">Matched</th><th className="num">Residual</th></tr></thead>
+              <tbody>
+                {runs.map((r: any) => (
+                  <tr key={r.id} title={r.id}>
+                    <td>{fmtDate(r.created_at)}</td>
+                    <td><span className={pillClass(r.status)}>{r.status}</span></td>
+                    <td className="num">{r.matched_left_count ?? "—"}/{r.left_count ?? "—"}</td>
+                    <td className="num evidence">{fmtEv(r.control_totals?.residual_by_currency)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <p className="small muted" style={{ margin: "10px 0 0" }}>
+              Last {runs.length} run{runs.length === 1 ? "" : "s"}: {runTotals.matched} matched · {runTotals.unmatched} unmatched (source records)
+            </p>
+          </>)}
+        </div>
+        <div className="card">
+          <div className="card-head"><h2>Recent imports</h2>
+            <button className="small ghost" onClick={() => goto("imports")}>View all</button></div>
+          {imports.length === 0 ? <p className="muted">No imports yet.</p> : (
+            <table>
+              <thead><tr><th>File</th><th>Status</th><th className="num">Valid / rows</th><th className="num">Date</th></tr></thead>
+              <tbody>
+                {imports.slice(0, 6).map((b: any) => (
+                  <tr key={b.id}>
+                    <td>{b.original_filename}</td>
+                    <td><span className={pillClass(b.status)}>{b.status}</span></td>
+                    <td className="num">{b.valid_rows}/{b.total_rows}</td>
+                    <td className="num">{fmtDate(b.created_at)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
       </div>
       <div>
         <div className="card">
@@ -236,6 +298,16 @@ function Overview({ fail, goto }: any) {
             </button>
           ))}
         </div>
+        {excByType.length > 0 && (
+          <div className="card">
+            <h2 style={{ marginTop: 0 }}>Exceptions by type</h2>
+            {excByType.map(([t, n]: any) => (
+              <button key={t} className="queue-row" onClick={() => goto("exceptions")}>
+                <span>{t}</span><span className="queue-count">{n}</span>
+              </button>
+            ))}
+          </div>
+        )}
         <div className="card">
           <h2 style={{ marginTop: 0 }}>Balances by currency</h2>
           {Object.keys(totals).length === 0 ? <p className="muted">No transactions yet.</p> : (
@@ -246,6 +318,16 @@ function Overview({ fail, goto }: any) {
               ))}</tbody>
             </table>
           )}
+        </div>
+        <div className="card">
+          <div className="card-head"><h2>Recent activity</h2>
+            <button className="small ghost" onClick={() => goto("audit")}>Audit log</button></div>
+          {activity.length === 0 ? <p className="muted">No activity yet.</p> : activity.map((e: any, i: number) => (
+            <div key={i} className="activity-row">
+              <span><b>{e.action}</b> <span className="muted">· {e.actor}</span></span>
+              <span className="muted small">{fmtTime(e.created_at)}</span>
+            </div>
+          ))}
         </div>
       </div>
     </div>
