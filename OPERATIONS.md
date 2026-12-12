@@ -23,6 +23,10 @@ See README.md. SQLite via `DATABASE_URL=sqlite:///./match.db` + `alembic upgrade
 
 ## Configuration
 `DATABASE_URL`, `MATCH_SECRET` (≥32 random chars, **enforced at startup when `ENVIRONMENT=production`**), `ENVIRONMENT` (`development`|`production`; production also makes session cookies `Secure`), `MATCH_STORAGE_DIR`, `TOKEN_TTL_SECONDS`, `MAX_FILE_BYTES`, `MAX_ROWS`, `MAX_COLUMNS`, `CORS_ORIGINS`.
+Optional enterprise integrations:
+- **SSO:** `SSO_ISSUER_URL`, `SSO_CLIENT_ID`, `SSO_CLIENT_SECRET`, `SSO_REDIRECT_URI` (defaults to `<base>/api/v1/auth/sso/callback`), `SSO_PROVIDER_NAME`, `SSO_DEFAULT_ORG_ID` or `SSO_ORG_DOMAIN_MAP` (JSON `{"domain": "org-uuid"}`), `SSO_DEFAULT_ROLE` (default `read_only`), `SSO_SCOPES`.
+- **Queue:** `REDIS_URL` (optional; workers wake via Redis lists, DB remains authoritative), `WORKER_PER_ORG_CONCURRENCY` (2), `WORKER_LEASE_SECONDS` (120).
+- **WAL backups:** `python scripts/wal_backup.py daemon --db-url ... --backup-dir ... --interval-seconds 86400 --retain-days 7` (see SECURITY.md addendum for cluster prerequisites; drill: `scripts/wal_restore_verify.py`).
 
 ## Verification commands (no Docker)
 ```powershell

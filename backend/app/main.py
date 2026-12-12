@@ -1,11 +1,11 @@
 from __future__ import annotations
-import hashlib, hmac, io, logging, os, re, secrets, time, uuid
+import hashlib, hmac, io, json, logging, os, re, secrets, time, uuid
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from fastapi import (BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request,
                      Response, UploadFile, status)
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, RedirectResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select, update as sa_update
 from sqlalchemy.orm import Session
@@ -23,8 +23,11 @@ from .models import (Adjustment, ApiKey, Approval, AuditEvent, Comment, Currency
                      MatchGroup, MatchGroupMember, NormalizedTransaction,
                      Organization, ReconciliationRule, ReconciliationRun,
                      SourceRecord, User)
-from .security import (TOKEN_TTL_SECONDS, create_token, hash_api_key, hash_password,
-                       new_api_key, validate_runtime_secret, verify_password, verify_token)
+from .security import (TOKEN_TTL_SECONDS, create_token, decrypt_secret, encrypt_secret,
+                       generate_recovery_codes, generate_totp_secret, hash_api_key,
+                       hash_password, hash_recovery_code, make_mfa_token, new_api_key,
+                       sign_data, totp_verify, validate_runtime_secret, verify_data,
+                       verify_password, verify_token)
 
 ROLES = {"owner", "admin", "import_operator", "reconciliation_operator", "reviewer", "approver", "auditor", "read_only"}
 ADMIN_ROLES = {"owner", "admin"}
@@ -264,6 +267,8 @@ def login(body: LoginIn, response: Response, db: Session = Depends(get_db)):
     if not user.is_active:
         raise HTTPException(401, "user inactive")
     _login_failures.pop(key, None)
+    if getattr(user, "totp_enabled", False):
+        return {"mfa_required": True, "mfa_token": make_mfa_token(user.id)}
     token = create_token(user.id, user.org_id, user.role, user.token_version)
     _set_auth_cookies(response, token)
     return {"access_token": token, "token_type": "bearer",
@@ -297,6 +302,247 @@ def logout(response: Response, db: Session = Depends(get_db), user: User = Depen
     db.commit()
     _clear_auth_cookies(response)
     return {"ok": True}
+
+
+# ---------- MFA (TOTP + recovery codes) ----------
+class MfaVerifyIn(BaseModel):
+    mfa_token: str
+    code: str | None = None
+    recovery_code: str | None = None
+
+
+@app.post("/api/v1/auth/mfa/verify")
+def mfa_verify(body: MfaVerifyIn, response: Response, db: Session = Depends(get_db)):
+    payload = verify_data(body.mfa_token)
+    if not payload or payload.get("purpose") != "mfa":
+        raise HTTPException(401, "invalid or expired MFA token; sign in again")
+    user = db.get(User, payload.get("sub", ""))
+    if not user or not user.is_active or not user.totp_enabled or not user.totp_secret_enc:
+        raise HTTPException(401, "MFA not enabled for this user")
+    ok = False
+    if body.recovery_code:
+        h = hash_recovery_code(body.recovery_code)
+        hashes = list(user.recovery_code_hashes or [])
+        if h in hashes:
+            hashes.remove(h)
+            user.recovery_code_hashes = hashes
+            ok = True
+    elif body.code and totp_verify(decrypt_secret(user.totp_secret_enc), body.code):
+        ok = True
+    if not ok:
+        raise HTTPException(401, "invalid MFA code")
+    append_audit(db, user.org_id, user.id, user.email, "auth.mfa_verified", "user", user.id)
+    db.commit()
+    token = create_token(user.id, user.org_id, user.role, user.token_version)
+    _set_auth_cookies(response, token)
+    return {"access_token": token, "token_type": "bearer", "org_id": user.org_id,
+            "user_id": user.id, "role": user.role}
+
+
+@app.post("/api/v1/auth/mfa/setup")
+def mfa_setup(response: Response, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    if user.totp_enabled:
+        raise HTTPException(409, "MFA already enabled; disable it first to reset")
+    secret = generate_totp_secret()
+    user.totp_secret_enc = encrypt_secret(secret)
+    append_audit(db, user.org_id, user.id, user.email, "auth.mfa_setup_started", "user", user.id)
+    db.commit()
+    from urllib.parse import quote
+    uri = (f"otpauth://totp/Match:{quote(user.email)}?secret={secret}"
+           f"&issuer=Match&algorithm=SHA1&digits=6&period=30")
+    return {"secret": secret, "otpauth_uri": uri}
+
+
+class MfaConfirmIn(BaseModel):
+    code: str
+
+
+@app.post("/api/v1/auth/mfa/confirm")
+def mfa_confirm(body: MfaConfirmIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    if not user.totp_secret_enc:
+        raise HTTPException(400, "run MFA setup first")
+    if not totp_verify(decrypt_secret(user.totp_secret_enc), body.code):
+        raise HTTPException(401, "invalid code")
+    codes = generate_recovery_codes()
+    user.totp_enabled = True
+    user.recovery_code_hashes = [hash_recovery_code(c) for c in codes]
+    append_audit(db, user.org_id, user.id, user.email, "auth.mfa_enabled", "user", user.id)
+    db.commit()
+    return {"enabled": True, "recovery_codes": codes,
+            "warning": "store these recovery codes now; each works once and only hashes are retained"}
+
+
+class MfaDisableIn(BaseModel):
+    code: str | None = None
+    password: str | None = None
+
+
+@app.post("/api/v1/auth/mfa/disable")
+def mfa_disable(body: MfaDisableIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    authorized = False
+    if user.totp_enabled and user.totp_secret_enc and body.code and \
+            totp_verify(decrypt_secret(user.totp_secret_enc), body.code):
+        authorized = True
+    if body.password and verify_password(body.password, user.password_hash):
+        authorized = True
+    if not authorized:
+        raise HTTPException(403, "provide a valid authenticator code or your password")
+    user.totp_enabled = False
+    user.totp_secret_enc = None
+    user.recovery_code_hashes = []
+    append_audit(db, user.org_id, user.id, user.email, "auth.mfa_disabled", "user", user.id)
+    db.commit()
+    return {"enabled": False}
+
+
+# ---------- SSO (OIDC authorization-code flow) ----------
+def _sso_cfg() -> dict:
+    return {
+        "enabled": bool(os.environ.get("SSO_ISSUER_URL") and os.environ.get("SSO_CLIENT_ID")),
+        "issuer": (os.environ.get("SSO_ISSUER_URL") or "").rstrip("/"),
+        "client_id": os.environ.get("SSO_CLIENT_ID", ""),
+        "client_secret": os.environ.get("SSO_CLIENT_SECRET", ""),
+        "provider_name": os.environ.get("SSO_PROVIDER_NAME", "SSO"),
+        "default_org_id": os.environ.get("SSO_DEFAULT_ORG_ID", ""),
+        "default_role": os.environ.get("SSO_DEFAULT_ROLE", "read_only"),
+    }
+
+
+_oidc_cache: dict = {"expires": 0.0, "data": None}
+
+
+def _oidc_discovery() -> dict:
+    cfg = _sso_cfg()
+    if not cfg["enabled"]:
+        raise HTTPException(503, "SSO is not configured (set SSO_ISSUER_URL and SSO_CLIENT_ID)")
+    now = time.time()
+    if _oidc_cache["data"] and _oidc_cache["expires"] > now:
+        return _oidc_cache["data"]
+    import httpx
+    try:
+        r = httpx.get(f"{cfg['issuer']}/.well-known/openid-configuration", timeout=10)
+        r.raise_for_status()
+        data = r.json()
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(502, f"SSO discovery failed: {e}")
+    _oidc_cache.update(data=data, expires=now + 300)
+    return data
+
+
+@app.get("/api/v1/auth/sso/config")
+def sso_config():
+    cfg = _sso_cfg()
+    return {"enabled": cfg["enabled"], "provider_name": cfg["provider_name"]}
+
+
+@app.get("/api/v1/auth/sso/login")
+def sso_login(request: Request):
+    cfg = _sso_cfg()
+    disc = _oidc_discovery()
+    nonce = secrets.token_urlsafe(16)
+    state = sign_data({"purpose": "sso", "nonce": nonce, "exp": int(time.time()) + 600})
+    redirect_uri = os.environ.get("SSO_REDIRECT_URI") or str(request.url_for("sso_callback"))
+    from urllib.parse import urlencode
+    params = {
+        "client_id": cfg["client_id"], "redirect_uri": redirect_uri,
+        "response_type": "code", "scope": os.environ.get("SSO_SCOPES", "openid email profile"),
+        "state": state, "nonce": nonce,
+    }
+    resp = RedirectResponse(f"{disc['authorization_endpoint']}?{urlencode(params)}", status_code=302)
+    secure = os.environ.get("ENVIRONMENT", "development") == "production"
+    resp.set_cookie("match_sso_state", state, httponly=True, samesite="lax",
+                    path="/api/v1/auth/sso", max_age=600, secure=secure)
+    return resp
+
+
+@app.get("/api/v1/auth/sso/callback", name="sso_callback")
+def sso_callback(request: Request, code: str | None = None, state: str | None = None,
+                 error: str | None = None, db: Session = Depends(get_db)):
+    if error:
+        raise HTTPException(401, f"SSO provider error: {error}")
+    if not code or not state:
+        raise HTTPException(401, "missing code/state")
+    cookie_state = request.cookies.get("match_sso_state", "")
+    payload = verify_data(state)
+    if not payload or payload.get("purpose") != "sso" or not cookie_state or \
+            not hmac.compare_digest(cookie_state, state):
+        raise HTTPException(401, "invalid SSO state")
+    cfg = _sso_cfg()
+    disc = _oidc_discovery()
+    import httpx
+    redirect_uri = os.environ.get("SSO_REDIRECT_URI") or str(request.url_for("sso_callback"))
+    try:
+        tok_resp = httpx.post(disc["token_endpoint"], timeout=15,
+                              data={"grant_type": "authorization_code", "code": code,
+                                    "redirect_uri": redirect_uri, "client_id": cfg["client_id"]},
+                              auth=(cfg["client_id"], cfg["client_secret"]))
+        tok_resp.raise_for_status()
+        id_token = tok_resp.json()["id_token"]
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(502, f"SSO token exchange failed: {e}")
+    try:
+        import jwt as _jwt
+        signing_key = _jwt.PyJWKClient(disc["jwks_uri"]).get_signing_key_from_jwt(id_token)
+        claims = _jwt.decode(id_token, signing_key.key, algorithms=["RS256"],
+                             audience=cfg["client_id"], issuer=cfg["issuer"],
+                             options={"require": ["exp", "iat", "aud", "iss"]})
+    except Exception as e:
+        raise HTTPException(401, f"invalid id_token: {e}")
+    if claims.get("nonce") != payload.get("nonce"):
+        raise HTTPException(401, "SSO nonce mismatch")
+    email = str(claims.get("email") or "").lower()
+    subject = str(claims.get("sub") or "")
+    if not email or not subject:
+        raise HTTPException(401, "id_token missing email/subject")
+    # Org resolution: tid/org_id claim -> SSO_DEFAULT_ORG_ID -> SSO_ORG_DOMAIN_MAP (JSON domain->org_id)
+    org_id = None
+    for claim in ("tid", "org_id"):
+        cand = str(claims.get(claim) or "")
+        if cand and db.get(Organization, cand):
+            org_id = cand; break
+    if not org_id and cfg["default_org_id"] and db.get(Organization, cfg["default_org_id"]):
+        org_id = cfg["default_org_id"]
+    if not org_id:
+        try:
+            mapping = json.loads(os.environ.get("SSO_ORG_DOMAIN_MAP", "{}"))
+        except Exception:
+            mapping = {}
+        domain = email.rsplit("@", 1)[-1]
+        cand = str(mapping.get(domain) or "")
+        if cand and db.get(Organization, cand):
+            org_id = cand
+    if not org_id:
+        raise HTTPException(500, "SSO org mapping not configured (set SSO_DEFAULT_ORG_ID or SSO_ORG_DOMAIN_MAP)")
+    user = db.execute(select(User).where(User.auth_provider == "sso",
+                                         User.sso_subject == subject)).scalar_one_or_none()
+    provisioned = False
+    if user is None:
+        user = db.execute(select(User).where(User.org_id == org_id, User.email == email)).scalar_one_or_none()
+        if user is not None:  # link verified IdP identity to existing account
+            user.auth_provider = "sso"; user.sso_subject = subject
+        else:
+            role = cfg["default_role"] if cfg["default_role"] in ROLES else "read_only"
+            user = User(org_id=org_id, email=email, password_hash=hash_password(secrets.token_urlsafe(32)),
+                        role=role, auth_provider="sso", sso_subject=subject)
+            db.add(user); provisioned = True
+            db.flush()  # apply column defaults (is_active) before the check below
+    if not user.is_active:
+        raise HTTPException(401, "user inactive")
+    append_audit(db, org_id, user.id, user.email,
+                 "auth.sso_provisioned" if provisioned else "auth.sso_login", "user", user.id,
+                 payload={"subject": subject})
+    db.commit()
+    if getattr(user, "totp_enabled", False):
+        return RedirectResponse(f"/#mfa={make_mfa_token(user.id)}", status_code=302)
+    token = create_token(user.id, user.org_id, user.role, user.token_version)
+    resp = RedirectResponse("/", status_code=302)
+    _set_auth_cookies(resp, token)
+    resp.delete_cookie("match_sso_state", path="/api/v1/auth/sso")
+    return resp
 
 
 @app.get("/api/v1/auth/me")
@@ -660,6 +906,8 @@ def create_run(body: RunIn, db: Session = Depends(get_db), user: User = Depends(
         append_audit(db, user.org_id, user.id, user.email, "run.queued", "reconciliation_run", run.id,
                      payload={"async": True, "job_id": job.id})
         db.commit()
+        from .queue import enqueue_job as _enqueue_job
+        _enqueue_job(job.id)  # best-effort Redis wake-up; DB row + worker polling are authoritative
         return {"id": run.id, "status": "RUNNING", "control_totals": {},
                 "candidate_search_truncated": False, "job_id": job.id}
     try:

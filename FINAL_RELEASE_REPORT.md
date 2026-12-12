@@ -53,9 +53,18 @@ SQLite engine probe: 5k pairs 7.9s, 20k pairs 31.0s. PostgreSQL: 2k pairs 9.4s. 
 ## Remaining limitations
 No MFA/SSO/password-reset email · single-node worker/throttling (external queue/Redis to scale out) · no WAL archiving/backup automation · no load/soak test · GitHub Actions runs not inspectable from authoring machine (private repo) · oversized modules (`main.py`, `App.tsx`) retained deliberately (risk-managed; new responsibilities live in `worker.py`, currency service in `financial.py`) · audit anchoring external not implemented.
 
+## Addendum (2026-12-12, second hardening pass) — SSO / MFA / external queue / WAL backups
+
+- **SSO (OIDC): VERIFIED** against a local fake IdP (real RSA/JWKS RS256 verification, state+nonce, code exchange, provisioning + account linking, reuse without duplicates). Not yet exercised against a real tenant — requires operator IdP registration (`SSO_*` env, see OPERATIONS.md).
+- **MFA (TOTP + recovery codes): VERIFIED** — setup/confirm/login-gate/verify/recovery-consume/disable lifecycle tested end-to-end via API; secrets Fernet-encrypted at rest.
+- **External queue (Redis transport): PARTIALLY VERIFIED** — `app/queue.py` (BRPOPLPUSH wake-up, ack) implemented with DB jobs authoritative + DB-polling fallback; worker integration tested via fakeredis. No real Redis server exists on the authoring machine — deploy one and set `REDIS_URL` for production (code path is real redis-py).
+- **Automated WAL backups: VERIFIED** — `scripts/wal_backup.py` (base backups, WAL switch, retention pruning, daemon loop) plus `wal_restore_verify.py` drill executed clean: base backup → post-backup writes → WAL archived (4 segments) → immediate stop → restore → replay → promote → 11 transactions + audit verified. Drill bugs found & fixed during development (psql argument ordering, postgresql.conf backslash escaping, archiver `.partial` settling, pg_ctl pipe inheritance).
+
+Updated totals: **62 tests** (SQLite + real PostgreSQL), PG perf 2,000 pairs ≈ 6.0s.
+
 ## Release decision
 **APPROVED for controlled production deployment (single-node, internal finance-team use)** with the caveats above.
-**NOT approved** for multi-instance scale-out or internet-facing sensitive-data deployment until SSO/MFA, external job queue, automated backups with WAL, and load testing are in place.
+**NOT approved** for multi-instance scale-out until the Redis queue is deployed against a real Redis and load-tested, WAL backups are automated with off-site copies (drill-verified locally), and SSO is registered with your IdP. Internet-facing use additionally needs an MFA enrollment policy at your org level.
 
 | Gate (§18) | Verdict |
 |---|---|

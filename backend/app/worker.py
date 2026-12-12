@@ -128,26 +128,54 @@ def process_job(db, job: Job) -> None:
     db.commit()
 
 
-def process_next(worker_id: str | None = None, lease_seconds: int = LEASE_SECONDS) -> bool:
+def claim_specific_job(db, job_id: str, worker_id: str, lease_seconds: int = LEASE_SECONDS) -> Job | None:
+    """Atomically claim one specific queued job (used by the Redis transport path)."""
+    now = _now()
+    res = db.execute(update(Job).where(Job.id == job_id, Job.status == "QUEUED")
+                     .values(status="CLAIMED", claimed_by=worker_id,
+                             lease_expires_at=now + timedelta(seconds=lease_seconds),
+                             attempts=Job.attempts + 1, updated_at=now))
+    db.commit()
+    if res.rowcount != 1:
+        return None
+    db.expire_all()
+    return db.get(Job, job_id)
+
+
+def _run_claimed(db, job: Job, worker_id: str, lease_seconds: int) -> None:
+    stop = threading.Event()
+    hb = threading.Thread(target=_heartbeat, args=(job.id, worker_id, stop, lease_seconds), daemon=True)
+    hb.start()
+    try:
+        process_job(db, job)
+    except Exception as e:
+        db.rollback()
+        db.expire_all()
+        fresh = db.get(Job, job.id)
+        if fresh:
+            _fail_job(db, fresh, e)
+    finally:
+        stop.set()
+
+
+def process_next(worker_id: str | None = None, lease_seconds: int = LEASE_SECONDS, queue=None) -> bool:
     worker_id = worker_id or f"worker-{uuid.uuid4().hex[:8]}"
     db = SessionLocal()
     try:
+        if queue is not None:
+            job_id = queue.dequeue(timeout=1)
+            if job_id:
+                job = claim_specific_job(db, job_id, worker_id, lease_seconds=lease_seconds)
+                if job is None:
+                    queue.ack(job_id)  # already claimed/completed elsewhere: duplicate delivery discarded
+                    return True
+                _run_claimed(db, job, worker_id, lease_seconds)
+                queue.ack(job_id)
+                return True
         job = claim_next_job(db, worker_id, lease_seconds=lease_seconds)
         if job is None:
             return False
-        stop = threading.Event()
-        hb = threading.Thread(target=_heartbeat, args=(job.id, worker_id, stop, lease_seconds), daemon=True)
-        hb.start()
-        try:
-            process_job(db, job)
-        except Exception as e:
-            db.rollback()
-            db.expire_all()
-            fresh = db.get(Job, job.id)
-            if fresh:
-                _fail_job(db, fresh, e)
-        finally:
-            stop.set()
+        _run_claimed(db, job, worker_id, lease_seconds)
         return True
     finally:
         db.close()
@@ -161,10 +189,18 @@ def main() -> None:
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     worker_id = args.worker_id or f"worker-{uuid.uuid4().hex[:8]}"
+    queue = None
+    if os.environ.get("REDIS_URL"):
+        try:
+            from .queue import RedisJobQueue
+            queue = RedisJobQueue()
+            logger.info("redis transport enabled (%s)", os.environ["REDIS_URL"].split("@")[-1])
+        except Exception as e:
+            logger.warning("redis unavailable (%s); falling back to DB polling", e)
     logger.info("worker %s starting (per-org concurrency=%s, lease=%ss)", worker_id, PER_ORG_CONCURRENCY, LEASE_SECONDS)
     try:
         while True:
-            did = process_next(worker_id)
+            did = process_next(worker_id, queue=queue)
             if args.once:
                 logger.info("processed=%s", did)
                 break

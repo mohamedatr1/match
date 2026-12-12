@@ -150,12 +150,29 @@ function Login({ onLogin }: { onLogin: (t: string) => void }) {
   const [mode, setMode] = useState<"login" | "register">("login");
   const [email, setEmail] = useState(""); const [password, setPassword] = useState("");
   const [org, setOrg] = useState(""); const [err, setErr] = useState(""); const [busy, setBusy] = useState(false);
+  const [sso, setSso] = useState<{ enabled: boolean; provider_name: string } | null>(null);
+  const [mfaToken, setMfaToken] = useState<string | null>(null);
+  const [mfaCode, setMfaCode] = useState("");
+  useEffect(() => {
+    api.get("/api/v1/auth/sso/config").then(setSso).catch(() => {});
+    const m = window.location.hash.match(/mfa=([^&]+)/);
+    if (m) setMfaToken(decodeURIComponent(m[1]));
+  }, []);
   async function submit(e: React.FormEvent) {
     e.preventDefault(); setBusy(true); setErr("");
     try {
+      if (mfaToken) {
+        const d = await api.post("/api/v1/auth/mfa/verify",
+                                 { mfa_token: mfaToken, code: mfaCode.trim() || undefined,
+                                   recovery_code: mfaCode.includes("-") ? mfaCode.trim() : undefined });
+        window.location.hash = "";
+        onLogin(d.access_token);
+        return;
+      }
       const path = mode === "login" ? "/api/v1/auth/login" : "/api/v1/auth/register";
       const body = mode === "login" ? { email, password } : { org_name: org, email, password };
       const d = await api.post(path, body);
+      if (d.mfa_required) { setMfaToken(d.mfa_token); return; }
       onLogin(d.access_token);
     } catch (e: any) { setErr(e.message); } finally { setBusy(false); }
   }
@@ -173,8 +190,14 @@ function Login({ onLogin }: { onLogin: (t: string) => void }) {
         </ul>
       </div>
       <div className="login-main"><form className="login-card" onSubmit={submit}>
-      <h1>{mode === "login" ? "Sign in" : "Create organization"}</h1>
+      <h1>{mfaToken ? "Verify authenticator" : mode === "login" ? "Sign in" : "Create organization"}</h1>
       {err && <div className="err" role="alert">{err}</div>}
+      {mfaToken ? (<>
+        <label htmlFor="mfa">6-digit code or recovery code</label>
+        <input id="mfa" required autoComplete="one-time-code" value={mfaCode} onChange={(e) => setMfaCode(e.target.value)} />
+        <div style={{ marginTop: 18 }}><button className="primary" disabled={busy} style={{ width: "100%" }}>Verify</button></div>
+      </>) : (<></>)}
+      {!mfaToken && (<>
       {mode === "register" && (<><label htmlFor="org">Organization</label>
         <input id="org" required value={org} onChange={(e) => setOrg(e.target.value)} /></>)}
       <label htmlFor="email">Email</label>
@@ -183,6 +206,13 @@ function Login({ onLogin }: { onLogin: (t: string) => void }) {
       <input id="pw" type="password" required autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} />
       <div style={{ marginTop: 18 }}><button className="primary" disabled={busy} style={{ width: "100%" }}>
         {mode === "login" ? "Sign in" : "Create organization"}</button></div>
+      {sso?.enabled && mode === "login" && (
+        <button type="button" style={{ width: "100%", marginTop: 10 }}
+          onClick={() => { window.location.href = "/api/v1/auth/sso/login"; }}>
+          Continue with {sso.provider_name}
+        </button>
+      )}
+      </>)}
       <p className="small muted" style={{ marginTop: 12 }}>
         {mode === "login" ? <>New organization? <button type="button" onClick={() => setMode("register")} style={{ border: 0, padding: 0, color: "var(--accent-dark)", background: "none", fontWeight: 600 }}>Register</button></>
           : <>Already registered? <button type="button" onClick={() => setMode("login")} style={{ border: 0, padding: 0, color: "var(--accent-dark)", background: "none", fontWeight: 600 }}>Sign in</button></>}
@@ -627,12 +657,34 @@ function Audit({ fail }: any) {
 
 function Settings({ fail, ok }: any) {
   const [users, setUsers] = useState<any[]>([]); const [email, setEmail] = useState(""); const [role, setRole] = useState("reviewer"); const [pw, setPw] = useState(""); const [me, setMe] = useState<any>(null);
+  const [mfaSecret, setMfaSecret] = useState(""); const [mfaUri, setMfaUri] = useState("");
+  const [mfaCode, setMfaCode] = useState(""); const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
   const load = async () => { const u = await loadOrFail(fail, () => api.get("/api/v1/users")); if (u) setUsers(u);
     const m = await loadOrFail(fail, () => api.get("/api/v1/auth/me")); if (m) setMe(m); };
   useEffect(() => { load(); }, []); // eslint-disable-line
   return (<>
     <h1>Organization &amp; Users</h1>
     {me && <div className="card"><h2 style={{ marginTop: 0 }}>Signed in as</h2><p className="evidence">{me.email} · role {me.role} · org <span className="mono">{me.org_id}</span></p></div>}
+    <div className="card"><h2 style={{ marginTop: 0 }}>Authenticator (MFA)</h2>
+      {!mfaSecret && <button onClick={async () => { const r = await loadOrFail(fail, () => api.post("/api/v1/auth/mfa/setup", {})); if (r) { setMfaSecret(r.secret); setMfaUri(r.otpauth_uri); } }}>Start MFA setup</button>}
+      {mfaSecret && (<>
+        <p className="small muted">Add this secret to your authenticator app, then confirm with a 6-digit code.</p>
+        <p className="mono evidence">{mfaSecret}</p>
+        <p className="evidence mono" style={{ wordBreak: "break-all" }}>{mfaUri}</p>
+        <div className="row">
+          <input placeholder="6-digit code" aria-label="MFA confirm code" value={mfaCode} onChange={(e) => setMfaCode(e.target.value)} />
+          <button className="primary" onClick={async () => { const r = await loadOrFail(fail, () => api.post("/api/v1/auth/mfa/confirm", { code: mfaCode })); if (r) { setRecoveryCodes(r.recovery_codes); setMfaCode(""); ok("MFA enabled. Store your recovery codes now."); } }}>Confirm &amp; enable</button>
+        </div>
+      </>)}
+      {recoveryCodes.length > 0 && (<>
+        <p className="small muted" style={{ marginTop: 12 }}>Recovery codes (shown once):</p>
+        <pre className="mono evidence">{recoveryCodes.join("\n")}</pre>
+      </>)}
+      <div className="row" style={{ marginTop: 12 }}>
+        <input placeholder="Code to disable MFA" aria-label="MFA disable code" value={mfaCode} onChange={(e) => setMfaCode(e.target.value)} />
+        <button onClick={async () => { const r = await loadOrFail(fail, () => api.post("/api/v1/auth/mfa/disable", { code: mfaCode })); if (r) { ok("MFA disabled."); setMfaCode(""); setMfaSecret(""); setRecoveryCodes([]); } }}>Disable MFA</button>
+      </div>
+    </div>
     <div className="card"><h2 style={{ marginTop: 0 }}>Create user (admins/owners)</h2>
       <form onSubmit={async (e) => { e.preventDefault(); const r = await loadOrFail(fail, () => api.post("/api/v1/users", { email, password: pw, role })); if (r) { ok("User created."); setEmail(""); setPw(""); load(); } }}>
         <div className="row"><input required type="email" placeholder="Email" value={email} onChange={(e) => setEmail(e.target.value)} aria-label="Email" />

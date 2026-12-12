@@ -32,7 +32,8 @@ class Organization(Base):
 
 class User(Base):
     __tablename__ = "users"
-    __table_args__ = (UniqueConstraint("org_id", "email", name="uq_user_org_email"),)
+    __table_args__ = (UniqueConstraint("org_id", "email", name="uq_user_org_email"),
+                      UniqueConstraint("auth_provider", "sso_subject", name="uq_sso_provider_subject"),)
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), nullable=False, index=True)
     email: Mapped[str] = mapped_column(String(320), nullable=False)
@@ -40,6 +41,11 @@ class User(Base):
     role: Mapped[str] = mapped_column(String(32), nullable=False,
         default="read_only")  # owner|admin|import_operator|reconciliation_operator|reviewer|approver|auditor|read_only
     token_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
+    auth_provider: Mapped[str] = mapped_column(String(16), default="local", server_default="local", nullable=False)
+    sso_subject: Mapped[str | None] = mapped_column(String(255))
+    totp_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
+    totp_secret_enc: Mapped[str | None] = mapped_column(Text)
+    recovery_code_hashes: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 

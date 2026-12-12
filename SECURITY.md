@@ -13,9 +13,15 @@
 - SQL injection: ORM parameterized queries throughout. CORS allowlist via env. No PAN/CVV fields anywhere.
 - Secrets via environment (`MATCH_SECRET`, DB credentials); `.env.example` contains placeholders only. Demo seed credentials are synthetic and must be changed/removed for real use.
 
+## SSO, MFA, queue & backup controls (2026-12-12 addendum)
+- **SSO (OIDC authorization-code flow):** `GET /auth/sso/login` → provider; callback verifies RS256 `id_token` against the provider JWKS (signature, issuer, audience, expiry, nonce, state cookie), provisions/links users by `(provider, subject)` (role from `SSO_DEFAULT_ROLE`, default least-privilege `read_only`), org resolved via `tid`/`org_id` claim → `SSO_DEFAULT_ORG_ID` → `SSO_ORG_DOMAIN_MAP`. Verified end-to-end against a local fake IdP issuing real signed JWTs (`test_sso_mfa.py`). Not yet exercised against a real tenant (Azure/Google/etc.) — requires your IdP registration (`SSO_ISSUER_URL`, `SSO_CLIENT_ID/SECRET`, `SSO_REDIRECT_URI`, org mapping).
+- **MFA:** TOTP (RFC 6238 SHA-1, ±1 window) with Fernet-encrypted secrets (key derived from `MATCH_SECRET`), 10 single-use hashed recovery codes, password+MFA login gate (`mfa_required` → short-lived MFA token → verify), disable requires authenticator code or password. Setup/confirm/disable in Settings.
+- **External queue:** durable DB jobs remain authoritative; optional Redis transport (`REDIS_URL`) wakes workers via lists (`app/queue.py`). Tested with fakeredis (protocol-compatible); no real Redis server was available on the authoring machine — deploy `redis-server` and set `REDIS_URL` in production (DB polling fallback keeps correctness without it).
+- **WAL backups:** `scripts/wal_backup.py` (base backups + WAL switch + retention pruning; `daemon` mode for hourly/daily automation) over a cluster configured with `wal_level=replica`, `archive_mode=on`. PITR drill (`wal_restore_verify.py`) executed: base backup → post-backup writes → WAL archive → hard stop → restore → replay → verified. Automate scheduling + off-site copies in production.
+
 ## Residual risks / required production steps
 - Terminate TLS at a reverse proxy; set `MATCH_SECRET` to a long random value (`ENVIRONMENT=production` enforces this at startup); rotate DB credentials.
 - Audit chain is application-level tamper-evidence, not legal immutability (see AUDIT_DESIGN.md).
 - Original-file storage volume must be encrypted at rest and backed up (OPERATIONS.md).
 - Login throttling is in-process (single node). For multi-instance deployments, move it (and async run execution) to shared infra (Redis/queue) and add edge rate limiting/WAF.
-- No MFA/SSO/password-reset-by-email implemented; integrate your IdP at the proxy or add them before internet-facing deployment with sensitive data.
+- MFA via email/password-reset flows not implemented (TOTP + recovery codes are); SSO needs your IdP tenant registration before first use (see addendum above).

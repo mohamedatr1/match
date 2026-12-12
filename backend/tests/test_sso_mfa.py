@@ -1,0 +1,201 @@
+"""SSO (OIDC, real RS256 verification vs a local fake IdP), MFA (TOTP +
+recovery codes), and Redis-transport queue tests."""
+import base64, json, threading, uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+import pytest
+from conftest import commit_import, make_user, setup_account_profile, upload_csv
+
+HEADER = "reference,amount,currency,type,date,fee,related_ref\n"
+
+
+def _b64url(n: int) -> str:
+    b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return base64.urlsafe_b64encode(b).decode().rstrip("=")
+
+
+@pytest.fixture()
+def fake_idp():
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.hazmat.primitives import serialization
+    import jwt as pyjwt
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    priv_pem = key.private_bytes(serialization.Encoding.PEM,
+                                  serialization.PrivateFormat.PKCS8,
+                                  serialization.NoEncryption())
+    pub = key.public_key().public_numbers()
+    jwks = {"keys": [{"kty": "RSA", "kid": "test-key-1", "use": "sig", "alg": "RS256",
+                      "n": _b64url(pub.n), "e": _b64url(pub.e)}]}
+    state = {"nonces": {}}
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _json(self, obj, code=200):
+            body = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            base = f"http://127.0.0.1:{self.server.server_port}"
+            if u.path == "/.well-known/openid-configuration":
+                self._json({"issuer": base, "authorization_endpoint": base + "/authorize",
+                            "token_endpoint": base + "/token", "jwks_uri": base + "/jwks"})
+            elif u.path == "/jwks":
+                self._json(jwks)
+            elif u.path == "/authorize":
+                q = parse_qs(u.query)
+                state["nonces"]["testcode"] = q.get("nonce", [""])[0]
+                self.send_response(302)
+                self.send_header("Location", f"{q['redirect_uri'][0]}?code=testcode&state={q['state'][0]}")
+                self.end_headers()
+            else:
+                self._json({}, 404)
+
+        def do_POST(self):
+            if urlparse(self.path).path == "/token":
+                length = int(self.headers.get("Content-Length", "0"))
+                form = parse_qs(self.rfile.read(length).decode())
+                assert form.get("grant_type", [""])[0] == "authorization_code"
+                now = int(__import__("time").time())
+                base = f"http://127.0.0.1:{self.server.server_port}"
+                claims = {"iss": base, "aud": "test-client", "sub": "sso-subject-1",
+                          "email": "sso-user@test.local", "iat": now, "exp": now + 600,
+                          "nonce": state["nonces"].get("testcode", "")}
+                token = pyjwt.encode(claims, priv_pem, algorithm="RS256", headers={"kid": "test-key-1"})
+                self._json({"id_token": token, "access_token": "fake-access", "token_type": "Bearer"})
+            else:
+                self._json({}, 404)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    yield f"http://127.0.0.1:{srv.server_port}"
+    srv.shutdown()
+
+
+@pytest.fixture()
+def sso_env(monkeypatch, fake_idp, owner):
+    monkeypatch.setenv("SSO_ISSUER_URL", fake_idp)
+    monkeypatch.setenv("SSO_CLIENT_ID", "test-client")
+    monkeypatch.setenv("SSO_CLIENT_SECRET", "test-secret")
+    monkeypatch.setenv("SSO_PROVIDER_NAME", "TestSSO")
+    monkeypatch.setenv("SSO_DEFAULT_ORG_ID", owner["org_id"])
+    monkeypatch.setenv("SSO_REDIRECT_URI", "http://testserver/api/v1/auth/sso/callback")
+    import sys, os
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+    import app.main as main_mod
+    main_mod._oidc_cache.update(data=None, expires=0)
+    yield fake_idp
+    main_mod._oidc_cache.update(data=None, expires=0)
+
+
+def _sso_login_flow(client):
+    r1 = client.get("/api/v1/auth/sso/login", follow_redirects=False)
+    assert r1.status_code == 302, r1.text
+    authorize_url = r1.headers["location"]
+    r2 = httpx.get(authorize_url, follow_redirects=False, timeout=10)
+    assert r2.status_code == 302, r2.text
+    callback_url = r2.headers["location"]
+    r3 = client.get(callback_url, follow_redirects=False)
+    return r3
+
+
+def test_sso_config_endpoint(client, monkeypatch):
+    monkeypatch.delenv("SSO_ISSUER_URL", raising=False)
+    monkeypatch.delenv("SSO_CLIENT_ID", raising=False)
+    r = client.get("/api/v1/auth/sso/config")
+    assert r.status_code == 200 and r.json()["enabled"] is False
+    assert client.get("/api/v1/auth/sso/login", follow_redirects=False).status_code == 503
+
+
+def test_sso_full_flow_provisions_and_reuses_user(client, sso_env, owner):
+    assert client.get("/api/v1/auth/sso/config").json() == {"enabled": True, "provider_name": "TestSSO"}
+    r3 = _sso_login_flow(client)
+    assert r3.status_code == 302 and r3.headers["location"] == "/", r3.text
+    me = client.get("/api/v1/auth/me")
+    assert me.status_code == 200 and me.json()["email"] == "sso-user@test.local", me.text
+    first_id = me.json()["id"]
+    # second login: same subject -> same user, no duplicate
+    r3b = _sso_login_flow(client)
+    assert r3b.status_code == 302, r3b.text
+    me2 = client.get("/api/v1/auth/me")
+    assert me2.json()["id"] == first_id
+
+
+def test_mfa_setup_login_recovery_and_disable(client, owner):
+    import sys, os
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+    from app.security import totp_code
+    email = f"mfa-{uuid.uuid4().hex[:8]}@test.local"
+    u = make_user(client, owner, email, "reviewer", password="mfa-pass-12345")
+    H = u["headers"]
+    setup = client.post("/api/v1/auth/mfa/setup", json={}, headers=H)
+    assert setup.status_code == 200, setup.text
+    secret = setup.json()["secret"]
+    assert setup.json()["otpauth_uri"].startswith("otpauth://totp/")
+    confirm = client.post("/api/v1/auth/mfa/confirm", json={"code": totp_code(secret)}, headers=H)
+    assert confirm.status_code == 200, confirm.text
+    recovery = confirm.json()["recovery_codes"]
+    assert len(recovery) == 10
+    # password login now demands MFA
+    login = client.post("/api/v1/auth/login", json={"email": email, "password": "mfa-pass-12345"})
+    assert login.status_code == 200 and login.json()["mfa_required"] is True, login.text
+    mt = login.json()["mfa_token"]
+    assert "access_token" not in login.json()
+    # wrong code rejected
+    assert client.post("/api/v1/auth/mfa/verify", json={"mfa_token": mt, "code": "000000"}).status_code == 401
+    # correct TOTP works
+    v = client.post("/api/v1/auth/mfa/verify", json={"mfa_token": mt, "code": totp_code(secret)})
+    assert v.status_code == 200, v.text
+    # recovery code works once
+    login2 = client.post("/api/v1/auth/login", json={"email": email, "password": "mfa-pass-12345"})
+    mt2 = login2.json()["mfa_token"]
+    v2 = client.post("/api/v1/auth/mfa/verify", json={"mfa_token": mt2, "recovery_code": recovery[0]})
+    assert v2.status_code == 200, v2.text
+    login3 = client.post("/api/v1/auth/login", json={"email": email, "password": "mfa-pass-12345"})
+    mt3 = login3.json()["mfa_token"]
+    assert client.post("/api/v1/auth/mfa/verify",
+                       json={"mfa_token": mt3, "recovery_code": recovery[0]}).status_code == 401  # consumed
+    # disable with valid code, then password-only login works
+    assert client.post("/api/v1/auth/mfa/disable", json={"code": totp_code(secret)}, headers=H).status_code == 200
+    login4 = client.post("/api/v1/auth/login", json={"email": email, "password": "mfa-pass-12345"})
+    assert login4.status_code == 200 and "access_token" in login4.json()
+
+
+def test_redis_queue_transport_and_worker(client, owner):
+    import sys, os
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+    import fakeredis
+    from app.queue import RedisJobQueue
+    from app.worker import process_next
+    fake = fakeredis.FakeRedis(decode_responses=True)
+    q = RedisJobQueue(client=fake)
+    q.enqueue("job-123")
+    assert q.depth() == 1
+    assert q.dequeue(timeout=1) == "job-123"
+    q.ack("job-123")
+    assert q.depth() == 0
+
+    # end-to-end: async run job delivered through the Redis transport to the worker
+    la, lp = setup_account_profile(client, owner, "Q-L")
+    ra, rp = setup_account_profile(client, owner, "Q-R")
+    lb = upload_csv(client, owner, lp, la, HEADER + "Q1,10.00,USD,payment,2026-01-05,,\n").json()["id"]
+    rb = upload_csv(client, owner, rp, ra, HEADER + "Q1,10.00,USD,settlement,2026-01-05,,\n").json()["id"]
+    commit_import(client, owner, lb); commit_import(client, owner, rb)
+    rule = client.post("/api/v1/rules", json={"name": "q-rule", "version": 1, "config": {}}, headers=owner["headers"]).json()
+    r = client.post("/api/v1/runs", json={"rule_id": rule["id"], "left_batch_ids": [lb], "right_batch_ids": [rb],
+                                          "async_mode": True}, headers=owner["headers"])
+    assert r.status_code == 201 and r.json().get("job_id"), r.text
+    q.enqueue(r.json()["job_id"])
+    assert process_next(worker_id="queue-test", queue=q) is True
+    run = client.get(f"/api/v1/runs/{r.json()['id']}", headers=owner["headers"]).json()
+    assert run["status"] == "COMPLETED" and run["control_totals"]["matched_left_count"] == 1, run
+    assert q.depth() == 0
