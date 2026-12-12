@@ -22,7 +22,7 @@ CSV/XLSX happy paths, European separators, invalid-row preservation with reasons
 `test_financial.py` (exactness, scales, locales, Hypothesis property) + `test_matching.py` (spec §19B fixtures 1–18 substantially: exact, 1:N, N:1, fee, missing, duplicate/ambiguous, repeated amounts, refund, reversal, chargeback linkage code path, currency mismatch, date tolerance before/after, rule-version change).
 
 ## 8. Security assessment
-See `SECURITY.md`/`THREAT_MODEL.md`. Adversarial tests cover cross-tenant access, unauthenticated/read-only denial, self-approval, malicious files, export injection, audit tampering.
+See `SECURITY.md`/`THREAT_MODEL.md`. Adversarial tests cover cross-tenant access, unauthenticated/read-only denial, self-approval, malicious files, export injection, audit tampering. Hardening pass added: HttpOnly cookie sessions + CSRF double-submit, token-version revocation (change-password/logout), login throttling (429), security headers/CSP, X-Request-ID propagation into audit correlation ids, production fail-fast on weak/missing `MATCH_SECRET`, audit per-org advisory lock + `UNIQUE(org,seq)`, metrics endpoint authorization. Remaining: no MFA/SSO/password-reset email; throttling/async are single-node (documented).
 
 ## 9. Approval & audit verification
 Maker–checker enforced server-side for import commit, match confirm, adjustment approve, finalize (owner/admin bootstrap exemption documented). Audit chain verifies intact and detects a mutated row (tested).
@@ -31,20 +31,20 @@ Maker–checker enforced server-side for import commit, match confirm, adjustmen
 5k exact pairs ≈ 7.9s; 20k ≈ 31.0s engine time (`scripts/perf.py`). Dominated by per-group ORM flushes. Not a production capacity claim; re-measure on target Postgres.
 
 ## 11. E2E evidence
-`test_e2e.py`: full spec §19F flow with synthetic data, including reviewer confirmation, adjustment approval by a second user, finalization guards, export, and audit verification — passing. Additionally **`scripts/e2e_live.py` against the real running server (:8011): 25/25 PASS** (SPA serving, JSON-404 routing, auth incl. bad-password rejection, import/commit, run, confirm, resolve, adjustment approval + self-approval block, finalize + duplicate guard, export, audit). Login "Not Found" bug fixed: root cause was an unrelated app holding :8000; Match now runs single-origin on :8011 via `scripts/start.ps1`.
+`test_e2e.py`: full §19F API flow — passing. **`scripts/e2e_live.py` vs running server: 25/25 PASS.** **`frontend/browser_smoke.mjs` (Playwright + installed Brave): ALL PASSED** — real Chromium cookie login, Overview panels, navigation, logout, zero console errors (screenshot `docs/overview-browser.png` visually inspected; three defects found there — currency-total formatting, stale topbar identity, activity wrapping — fixed and regression-tested). Login "Not Found" bug fixed: unrelated app held :8000; Match runs single-origin on :8011 via `scripts/start.ps1`.
 
 ## 12. Backup & restore results
-**NOT VERIFIED on this machine** (no Docker/PostgreSQL available during authoring). Procedures documented in `OPERATIONS.md`; CI proves schema creation on real PostgreSQL. Rehearse restore before production.
+**NOT VERIFIED** (restore rehearsal not executed). Procedures documented in `OPERATIONS.md`. Separately, real PostgreSQL **is** now verified: `scripts/pg_verify.py` (embedded pgserver — no Docker) runs alembic migrations from an empty database and the full suite: **33 passed**. Rehearse backup→restore before production.
 
 ## 13. Known limitations
-Synchronous (non-queued) reconciliation/import processing; no Playwright browser E2E; grouped-search rival heuristics for fee phase; audit chain is app-level tamper evidence (not external anchoring); Postgres runtime behavior verified via CI configuration but not executed locally; XLSX numeric cells read via `repr` text (formula cells rejected); no SSO/WAF/rate-limit middleware (edge proxy responsibility); FX matching intentionally absent.
+Synchronous-by-default processing (`async_mode` uses in-process BackgroundTasks — single node; external queue needed to scale out); login throttling is in-process (single node); no MFA/SSO/password-reset email; audit chain is app-level tamper evidence (not external anchoring); XLSX numeric cells read via `repr` text (formula cells rejected); FX matching intentionally absent; GitHub Actions CI is defined but its runs could not be inspected from this machine (private repo, no `gh` CLI); backup/restore rehearsal outstanding.
 
 ## 14. Requirement verdicts
 | Requirement | Verdict |
 |---|---|
 | Clean install (native, no Docker) | VERIFIED (`start.ps1`: venv check → alembic from empty → seed → serve :8011; live E2E green) |
-| Docker Compose path | PARTIALLY VERIFIED (compose defined; Docker unavailable on this machine) |
-| Migrations from empty DB | VERIFIED (SQLite locally, 23 tables; Postgres in CI config) |
+| Docker Compose path | PARTIALLY VERIFIED (compose defined; Docker unavailable on this machine — PostgreSQL itself verified via embedded server) |
+| Migrations from empty DB | VERIFIED (SQLite locally 23+ tables; **real PostgreSQL via embedded pgserver**, incl. idempotent 0002) |
 | AuthN/AuthZ + tenant isolation | VERIFIED (tests) |
 | CSV/XLSX import + validation + originals preserved | VERIFIED |
 | Exact Decimal arithmetic + currency rules | VERIFIED |
@@ -56,18 +56,21 @@ Synchronous (non-queued) reconciliation/import processing; no Playwright browser
 | Backend approval policy | VERIFIED |
 | Audit + verification | VERIFIED (within documented threat model) |
 | Export security | VERIFIED |
-| API + web app on real data | VERIFIED (API tests; frontend build; live HTTP E2E incl. SPA serving on :8011; still no Playwright browser E2E) |
+| API + web app on real data | VERIFIED (API tests; frontend build; live HTTP E2E; Playwright+Chromium browser smoke incl. cookie login/logout) |
+| Session security (cookies/CSRF/revocation/throttling/headers) | VERIFIED (hardening tests + browser smoke) |
+| Async run execution | PARTIALLY VERIFIED (BackgroundTasks single-node; tested completion) |
 | Concurrency (duplicate finalize/commit) | PARTIALLY VERIFIED (guards + tests; no load/concurrency harness) |
 | Backup restoration | NOT VERIFIED locally (documented; rehearse in target env) |
 | CI passes | PARTIALLY VERIFIED (workflow defined; not executed on GitHub from here) |
 | No regulatory claim | VERIFIED (none made) |
 
 ## Exact commands & results (authoring machine)
-- `.\.venv\Scripts\python -m pytest backend\tests -q` → **25 passed**
+- `.\.venv\Scripts\python -m pytest backend\tests -q` → **33 passed** (SQLite) · `scripts\pg_verify.py` → **33 passed on real PostgreSQL**
 - `cd backend; alembic upgrade head` (empty SQLite) → 23 tables
 - `python -m app.seed` → demo imports committed; run residual −9.00 USD with fees explained
 - `npm run build --prefix frontend` → success
 - `python scripts/perf.py 5000` → 7.893s · `20000` → 30.953s
 - `python scripts/e2e_live.py` (server on :8011) → **25/25 PASS**; demo login `demo@match.local` verified live
+- `node frontend/browser_smoke.mjs` → **ALL PASSED** (cookie login, panels, navigation, logout, no console errors)
 
 Vercel CLI note: not installed on this machine and not required — deployment target here is Docker Compose/PostgreSQL (`npm i -g vercel` only if you later choose Vercel hosting).

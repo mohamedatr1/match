@@ -91,6 +91,7 @@ button.ghost { border: 0; background: transparent; color: var(--accent-dark); fo
 .activity-row { display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
 .activity-row:last-child { border-bottom: 0; }
+.activity-time { white-space: nowrap; }
 
 table { border-collapse: collapse; width: 100%; }
 th, td { border-bottom: 1px solid var(--border); padding: 8px 10px; text-align: left; vertical-align: top; }

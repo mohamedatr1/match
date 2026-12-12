@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { Component, useCallback, useEffect, useState, type ReactNode } from "react";
 import {
   ArrowRightLeft, BadgeCheck, Bell, Check, Database, FileUp, LayoutGrid, LogOut,
   Scale, ScrollText, Search, Settings as SettingsIcon, SlidersHorizontal, TriangleAlert,
   type LucideIcon,
 } from "lucide-react";
-import { api, clearToken, fmtAmount, fmtEv, getToken, setToken } from "./api";
+import { api, clearToken, fmtAmount, fmtEv, getToken } from "./api";
 
 type Section = "overview" | "sources" | "imports" | "transactions" | "rules" | "runs" | "exceptions" | "approvals" | "audit" | "settings";
 
@@ -43,8 +43,22 @@ const pillClass = (s: string) =>
   ["SUGGESTED", "OPEN", "ASSIGNED", "UNDER_REVIEW", "REOPENED", "PENDING_APPROVAL", "STAGED"].includes(s) ? "pill warn" :
   ["AMBIGUOUS", "REJECTED", "FAILED"].includes(s) ? "pill bad" : "pill";
 
+class ErrorBoundary extends Component<{ children: ReactNode }, { error: string | null }> {
+  state = { error: null as string | null };
+  static getDerivedStateFromError(e: Error) { return { error: e.message }; }
+  componentDidCatch(e: Error) { console.error("UI error", e); }
+  render() {
+    if (this.state.error) return (
+      <div className="card"><h2>Something went wrong</h2>
+        <p className="muted">{this.state.error}</p>
+        <button onClick={() => window.location.reload()}>Reload</button></div>
+    );
+    return this.props.children;
+  }
+}
+
 export default function App() {
-  const [token, setTokenState] = useState<string | null>(getToken());
+  const [authed, setAuthed] = useState<boolean | null>(null);
   const [section, setSection] = useState<Section>("overview");
   const [err, setErr] = useState("");
   const [msg, setMsg] = useState("");
@@ -55,12 +69,23 @@ export default function App() {
   const go = (s: Section) => { setSection(s); setErr(""); setMsg(""); };
 
   useEffect(() => {
-    if (!token) return;
+    api.get("/api/v1/auth/me")
+      .then((u: any) => { setMe(u); setAuthed(true); })
+      .catch(() => setAuthed(false));
+  }, []);
+  useEffect(() => {
+    if (!authed) return;
     api.get("/api/v1/auth/me").then(setMe).catch(() => {});
     api.get("/api/v1/reports/overview").then((d) => setOpenExc(d.open_exceptions || 0)).catch(() => {});
-  }, [token]);
+  }, [authed]);
 
-  if (!token) return <Login onLogin={(t) => { setToken(t); setTokenState(t); }} />;
+  const signOut = async () => {
+    try { await api.post("/api/v1/auth/logout", {}); } catch { /* session may be Bearer-only */ }
+    clearToken(); setMe(null); setAuthed(false);
+  };
+
+  if (authed === null) return <p className="muted" style={{ padding: 24 }}>Loading…</p>;
+  if (!authed) return <Login onLogin={() => setAuthed(true)} />;
   const initials = (me?.email || "M").slice(0, 2).toUpperCase();
   return (
     <div className="layout">
@@ -82,7 +107,7 @@ export default function App() {
           ))}
         </nav>
         <div className="side-foot">
-          <button onClick={() => { clearToken(); setTokenState(null); }}><LogOut size={15} strokeWidth={1.8} /> Sign out</button>
+          <button onClick={signOut}><LogOut size={15} strokeWidth={1.8} /> Sign out</button>
         </div>
       </aside>
       <div className="contentcol">
@@ -103,6 +128,7 @@ export default function App() {
         <main className="main">
           {err && <div className="err" role="alert">{err}</div>}
           {msg && <div className="okbox" role="status">{msg}</div>}
+          <ErrorBoundary key={section}>
           {section === "overview" && <Overview fail={fail} goto={go} />}
           {section === "sources" && <Sources fail={fail} ok={setMsg} />}
           {section === "imports" && <Imports fail={fail} ok={setMsg} />}
@@ -113,6 +139,7 @@ export default function App() {
           {section === "approvals" && <Approvals fail={fail} ok={setMsg} />}
           {section === "audit" && <Audit fail={fail} />}
           {section === "settings" && <Settings fail={fail} ok={setMsg} />}
+          </ErrorBoundary>
         </main>
       </div>
     </div>
@@ -324,8 +351,8 @@ function Overview({ fail, goto }: any) {
             <button className="small ghost" onClick={() => goto("audit")}>Audit log</button></div>
           {activity.length === 0 ? <p className="muted">No activity yet.</p> : activity.map((e: any, i: number) => (
             <div key={i} className="activity-row">
-              <span><b>{e.action}</b> <span className="muted">· {e.actor}</span></span>
-              <span className="muted small">{fmtTime(e.created_at)}</span>
+              <span><b>{e.action}</b><br /><span className="muted small">{e.actor}</span></span>
+              <span className="muted small activity-time">{fmtTime(e.created_at)}</span>
             </div>
           ))}
         </div>
@@ -501,7 +528,7 @@ function Runs({ fail, ok }: any) {
           <td className="num">{r.control_totals?.unmatched_left_count ?? "—"} / {r.control_totals?.unmatched_right_count ?? "—"}</td>
           <td className="evidence">{fmtEv(r.control_totals?.residual_by_currency)}</td>
           <td><div className="row"><button className="small" onClick={() => open(r)}>Inspect</button>
-            <a className="small" href={`/api/v1/runs/${r.id}/export.csv`} onClick={async (e) => { e.preventDefault(); const t = getToken(); const res = await fetch(`/api/v1/runs/${r.id}/export.csv`, { headers: t ? { Authorization: `Bearer ${t}` } : {} }); if (!res.ok) { fail(new Error("Export failed")); return; } const blob = await res.blob(); const url = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = url; a.download = `run-${r.id}.csv`; a.click(); URL.revokeObjectURL(url); ok("Export downloaded (formula-injection escaped)."); }}>Export CSV</a>
+            <a className="small" href={`/api/v1/runs/${r.id}/export.csv`} onClick={async (e) => { e.preventDefault(); const t = getToken(); const res = await fetch(`/api/v1/runs/${r.id}/export.csv`, { credentials: "include", headers: t ? { Authorization: `Bearer ${t}` } : {} }); if (!res.ok) { fail(new Error("Export failed")); return; } const blob = await res.blob(); const url = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = url; a.download = `run-${r.id}.csv`; a.click(); URL.revokeObjectURL(url); ok("Export downloaded (formula-injection escaped)."); }}>Export CSV</a>
             {r.status === "COMPLETED" && <button className="small" onClick={() => acted(() => api.post(`/api/v1/runs/${r.id}/finalize`, { acknowledge_open_high_exceptions: true, acknowledge_unconfirmed_suggestions: true }), "Run finalized (with explicit acknowledgements recorded in audit).")}>Finalize</button>}</div></td></tr>)}
         </tbody></table>
       {runs.length === 0 && <p className="muted">No runs yet.</p>}

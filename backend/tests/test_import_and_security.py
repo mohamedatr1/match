@@ -105,6 +105,7 @@ def test_cross_tenant_isolation(client, owner):
 
 
 def test_unauthenticated_and_readonly_blocked(client, owner):
+    client.cookies.clear()  # drop cookie sessions left by earlier tests
     assert client.get("/api/v1/transactions").status_code == 401
     ro = make_user(client, owner, "ro@test.local", "read_only")
     acct, _ = setup_account_profile(client, owner, "RoBank")

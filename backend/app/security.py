@@ -1,6 +1,21 @@
 import base64, hashlib, hmac, json, os, secrets, time
 
+ENVIRONMENT = os.environ.get("ENVIRONMENT", "development")
 SECRET = os.environ.get("MATCH_SECRET", "dev-only-change-me-in-production-please-set-env")
+_DEV_SECRET = "dev-only-change-me-in-production-please-set-env"
+
+
+def validate_runtime_secret() -> None:
+    """Fail fast in production: the built-in dev secret must never sign tokens
+    in a real deployment, and the secret must be long."""
+    import os as _os
+    env = _os.environ.get("ENVIRONMENT", "development")
+    secret = _os.environ.get("MATCH_SECRET", "")
+    if env == "production":
+        if not secret or secret == _DEV_SECRET or len(secret) < 32:
+            raise RuntimeError(
+                "MATCH_SECRET must be set to a random value of at least 32 characters "
+                "when ENVIRONMENT=production")
 TOKEN_TTL_SECONDS = int(os.environ.get("TOKEN_TTL_SECONDS", "3600"))
 
 
@@ -27,8 +42,9 @@ def _unb64(s: str) -> bytes:
     return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
 
 
-def create_token(user_id: str, org_id: str, role: str) -> str:
-    payload = {"sub": user_id, "org": org_id, "role": role, "exp": int(time.time()) + TOKEN_TTL_SECONDS}
+def create_token(user_id: str, org_id: str, role: str, token_version: int = 1) -> str:
+    payload = {"sub": user_id, "org": org_id, "role": role, "ver": token_version,
+               "exp": int(time.time()) + TOKEN_TTL_SECONDS}
     body = _b64(json.dumps(payload, separators=(",", ":")).encode())
     sig = _b64(hmac.new(SECRET.encode(), body.encode(), hashlib.sha256).digest())
     return f"{body}.{sig}"

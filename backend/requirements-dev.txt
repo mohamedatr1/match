@@ -1,0 +1,2 @@
+# Dev/test-only extras (not needed to run Match in production)
+pgserver>=0.1.4

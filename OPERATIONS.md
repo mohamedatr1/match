@@ -22,7 +22,20 @@ See README.md. SQLite via `DATABASE_URL=sqlite:///./match.db` + `alembic upgrade
 ```
 
 ## Configuration
-`DATABASE_URL`, `MATCH_SECRET` (required in prod), `MATCH_STORAGE_DIR`, `TOKEN_TTL_SECONDS`, `MAX_FILE_BYTES`, `MAX_ROWS`, `MAX_COLUMNS`, `CORS_ORIGINS`.
+`DATABASE_URL`, `MATCH_SECRET` (≥32 random chars, **enforced at startup when `ENVIRONMENT=production`**), `ENVIRONMENT` (`development`|`production`; production also makes session cookies `Secure`), `MATCH_STORAGE_DIR`, `TOKEN_TTL_SECONDS`, `MAX_FILE_BYTES`, `MAX_ROWS`, `MAX_COLUMNS`, `CORS_ORIGINS`.
+
+## Verification commands (no Docker)
+```powershell
+.\.venv\Scripts\python scripts\pg_verify.py        # real PostgreSQL (embedded): alembic from empty + full suite
+node frontend\browser_smoke.mjs                    # Playwright + installed Brave/Chrome/Edge
+.\.venv\Scripts\python scripts\e2e_live.py         # HTTP E2E vs running :8011 server
+```
+
+## Day-2 operations
+- **Metrics:** `GET /api/v1/system/metrics` (owner/admin/auditor) — org-scoped counts.
+- **Async runs:** `POST /runs` with `"async_mode": true` returns `202`-style `RUNNING`; poll `GET /runs/{id}` until `COMPLETED`/`FAILED` (single-node BackgroundTasks worker; use an external queue when scaling out).
+- **Sessions:** users change passwords via `POST /auth/change-password` (revokes all other sessions); `POST /auth/logout` revokes everything including API bearer tokens.
+- **Tracing:** every response carries `X-Request-ID`; audit events from that request share it as correlation id. Server logs one line per request (method, path, status, ms, rid).
 
 ## Runbook essentials
 - **Migrations:** `alembic upgrade head` (backend container does this on start). Downgrade: `alembic downgrade -1` (baseline migration drops all tables — take a backup first).

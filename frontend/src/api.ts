@@ -5,18 +5,28 @@ export const clearToken = () => localStorage.removeItem(TOKEN_KEY);
 
 export class ApiUnreachableError extends Error {
   constructor() {
-    super("Cannot reach the Match API server. Start the services first (scripts\\start.ps1), then retry. If you opened the Vite dev server (:5173) without the backend on :8000, the login request has nowhere to go.");
+    super("Cannot reach the Match API server. Start the services first (scripts\\start.ps1), then retry.");
   }
+}
+
+function csrfFromCookie(): string | null {
+  const m = document.cookie.match(/(?:^|;\s*)match_csrf=([^;]+)/);
+  return m ? decodeURIComponent(m[1]) : null;
 }
 
 async function req(path: string, init: RequestInit = {}): Promise<any> {
   const headers = new Headers(init.headers || {});
-  const token = getToken();
+  const token = getToken(); // legacy/API bearer (optional); browser uses HttpOnly cookie
   if (token) headers.set("Authorization", `Bearer ${token}`);
+  const method = (init.method || "GET").toUpperCase();
+  if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
+    const csrf = csrfFromCookie();
+    if (csrf) headers.set("X-CSRF-Token", csrf);
+  }
   if (init.body && typeof init.body === "string") headers.set("Content-Type", "application/json");
   let res: Response;
   try {
-    res = await fetch(path, { ...init, headers });
+    res = await fetch(path, { ...init, headers, credentials: "include" });
   } catch {
     throw new ApiUnreachableError();
   }
@@ -24,7 +34,6 @@ async function req(path: string, init: RequestInit = {}): Promise<any> {
   let data: any = text;
   try { data = JSON.parse(text); } catch { /* csv/plain */ }
   if (!res.ok) {
-    // A bare HTML/JSON "Not Found" from a dev proxy means the API wasn't routed.
     const rawDetail = data && typeof data === "object" ? data.detail : undefined;
     if (res.status === 404 && (rawDetail === "Not Found" || text.includes("<html"))) {
       throw new ApiUnreachableError();

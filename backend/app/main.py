@@ -1,16 +1,16 @@
 from __future__ import annotations
-import hashlib, io, os, re
+import hashlib, hmac, io, logging, os, re, secrets, time, uuid
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
-from fastapi import (Depends, FastAPI, File, Form, HTTPException, Query, Request,
-                     UploadFile, status)
+from fastapi import (BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request,
+                     Response, UploadFile, status)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from .audit import append_audit, verify_chain
+from .audit import append_audit, correlation_id_var, verify_chain
 from .database import Base, SessionLocal, engine, get_db
 from .engine import run_reconciliation
 from .financial import CURRENCY_MINOR_UNITS, FinancialError, quantize_money
@@ -22,7 +22,8 @@ from .models import (Adjustment, ApiKey, Approval, AuditEvent, Comment, Currency
                      MatchGroup, MatchGroupMember, NormalizedTransaction,
                      Organization, ReconciliationRule, ReconciliationRun,
                      SourceRecord, User)
-from .security import create_token, hash_api_key, hash_password, new_api_key, verify_password, verify_token
+from .security import (TOKEN_TTL_SECONDS, create_token, hash_api_key, hash_password,
+                       new_api_key, validate_runtime_secret, verify_password, verify_token)
 
 ROLES = {"owner", "admin", "import_operator", "reconciliation_operator", "reviewer", "approver", "auditor", "read_only"}
 ADMIN_ROLES = {"owner", "admin"}
@@ -31,12 +32,37 @@ DECIDE_ROLES = ADMIN_ROLES | {"reviewer", "approver"}
 
 app = FastAPI(title="Match API", version="1.0.0",
               description="Financial reconciliation and data-integrity platform. Exact Decimal arithmetic; deterministic matching; maker-checker approvals; hash-chained audit.")
-app.add_middleware(CORSMiddleware, allow_origins=os.environ.get("CORS_ORIGINS", "http://localhost:5173").split(","),
+app.add_middleware(CORSMiddleware, allow_origins=os.environ.get("CORS_ORIGINS", "http://localhost:5174").split(","),
                    allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+
+logger = logging.getLogger("match")
+
+
+@app.middleware("http")
+async def security_logging_middleware(request: Request, call_next):
+    rid = request.headers.get("X-Request-ID") or uuid.uuid4().hex
+    cv_token = correlation_id_var.set(rid)
+    started = time.perf_counter()
+    try:
+        response = await call_next(request)
+    finally:
+        correlation_id_var.reset(cv_token)
+    response.headers["X-Request-ID"] = rid
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "same-origin"
+    if request.url.path not in ("/docs", "/openapi.json", "/redoc"):
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; font-src 'self' data:; connect-src 'self'")
+    logger.info("%s %s -> %s (%.1f ms) rid=%s", request.method, request.url.path,
+                response.status_code, (time.perf_counter() - started) * 1000, rid)
+    return response
 
 
 @app.on_event("startup")
 def startup():
+    validate_runtime_secret()
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
     try:
@@ -73,6 +99,20 @@ def txn_dict(t: NormalizedTransaction):
             "duplicate_candidate": t.duplicate_candidate}
 
 
+def _user_from_payload(payload: dict, db: Session) -> User:
+    user = db.get(User, payload.get("sub", ""))
+    if not user or not user.is_active:
+        raise HTTPException(401, "inactive user")
+    if user.org_id != payload.get("org"):
+        raise HTTPException(401, "token org mismatch")
+    if int(payload.get("ver", 1)) != int(getattr(user, "token_version", 1) or 1):
+        raise HTTPException(401, "token revoked (credentials changed); sign in again")
+    return user
+
+
+CSRF_EXEMPT_PATHS = {"/api/v1/auth/login", "/api/v1/auth/register"}
+
+
 def get_current_user(request: Request, db: Session = Depends(get_db)):
     api_key = request.headers.get("X-API-Key")
     if api_key:
@@ -85,17 +125,38 @@ def get_current_user(request: Request, db: Session = Depends(get_db)):
             raise HTTPException(401, "inactive user")
         return user
     auth = request.headers.get("Authorization", "")
-    if not auth.startswith("Bearer "):
-        raise HTTPException(401, "missing bearer token")
-    payload = verify_token(auth[7:])
-    if not payload:
-        raise HTTPException(401, "invalid or expired token")
-    user = db.get(User, payload["sub"])
-    if not user or not user.is_active:
-        raise HTTPException(401, "inactive user")
-    if user.org_id != payload.get("org"):
-        raise HTTPException(401, "token org mismatch")
-    return user
+    if auth.startswith("Bearer "):
+        payload = verify_token(auth[7:])
+        if not payload:
+            raise HTTPException(401, "invalid or expired token")
+        return _user_from_payload(payload, db)
+    # Browser cookie session (HttpOnly) + double-submit CSRF on mutations.
+    cookie_token = request.cookies.get("match_session")
+    if cookie_token:
+        payload = verify_token(cookie_token)
+        if not payload:
+            raise HTTPException(401, "invalid or expired session")
+        user = _user_from_payload(payload, db)
+        if request.method not in ("GET", "HEAD", "OPTIONS") and request.url.path not in CSRF_EXEMPT_PATHS:
+            provided = request.headers.get("X-CSRF-Token", "")
+            expected = request.cookies.get("match_csrf", "")
+            if not expected or not provided or not hmac.compare_digest(provided, expected):
+                raise HTTPException(403, "CSRF token missing or invalid")
+        return user
+    raise HTTPException(401, "missing credentials")
+
+
+def _set_auth_cookies(response: Response, token: str) -> None:
+    secure = os.environ.get("ENVIRONMENT", "development") == "production"
+    response.set_cookie("match_session", token, httponly=True, samesite="lax",
+                        path="/", max_age=TOKEN_TTL_SECONDS, secure=secure)
+    response.set_cookie("match_csrf", secrets.token_urlsafe(24), httponly=False,
+                        samesite="lax", path="/", max_age=TOKEN_TTL_SECONDS, secure=secure)
+
+
+def _clear_auth_cookies(response: Response) -> None:
+    response.delete_cookie("match_session", path="/")
+    response.delete_cookie("match_csrf", path="/")
 
 
 def require_role(user: User, allowed: set[str]):
@@ -140,7 +201,7 @@ def ready(db: Session = Depends(get_db)):
 class RegisterIn(BaseModel):
     org_name: str = Field(min_length=1, max_length=200)
     email: str = Field(min_length=3, max_length=320)
-    password: str = Field(min_length=8, max_length=200)
+    password: str = Field(min_length=10, max_length=200)
 
 
 class LoginIn(BaseModel):
@@ -149,7 +210,7 @@ class LoginIn(BaseModel):
 
 
 @app.post("/api/v1/auth/register", status_code=201)
-def register(body: RegisterIn, db: Session = Depends(get_db)):
+def register(body: RegisterIn, response: Response, db: Session = Depends(get_db)):
     if "@" not in body.email:
         raise HTTPException(422, "invalid email")
     existing = db.execute(select(User).where(User.email == body.email)).scalar_one_or_none()
@@ -161,19 +222,69 @@ def register(body: RegisterIn, db: Session = Depends(get_db)):
     db.add(user); db.flush()
     append_audit(db, org.id, user.id, user.email, "org.registered", "organization", org.id)
     db.commit()
-    token = create_token(user.id, org.id, user.role)
+    token = create_token(user.id, org.id, user.role, user.token_version)
+    _set_auth_cookies(response, token)
     return {"access_token": token, "token_type": "bearer", "org_id": org.id, "user_id": user.id, "role": user.role}
 
 
+# In-process login throttling (single-node; put Redis/edge limiting in front at scale).
+_login_failures: dict[str, list[float]] = {}
+_LOGIN_WINDOW_SECONDS = 300
+_LOGIN_MAX_FAILURES = 5
+
+
+def _login_is_limited(key: str) -> bool:
+    now = time.time()
+    recent = [t for t in _login_failures.get(key, []) if now - t < _LOGIN_WINDOW_SECONDS]
+    _login_failures[key] = recent
+    return len(recent) >= _LOGIN_MAX_FAILURES
+
+
 @app.post("/api/v1/auth/login")
-def login(body: LoginIn, db: Session = Depends(get_db)):
-    user = db.execute(select(User).where(User.email == body.email.lower())).scalar_one_or_none()
+def login(body: LoginIn, response: Response, db: Session = Depends(get_db)):
+    key = body.email.lower()
+    if _login_is_limited(key):
+        raise HTTPException(429, "too many failed login attempts; retry in a few minutes")
+    user = db.execute(select(User).where(User.email == key)).scalar_one_or_none()
     if not user or not verify_password(body.password, user.password_hash):
+        _login_failures.setdefault(key, []).append(time.time())
         raise HTTPException(401, "invalid credentials")
     if not user.is_active:
         raise HTTPException(401, "user inactive")
-    return {"access_token": create_token(user.id, user.org_id, user.role), "token_type": "bearer",
+    _login_failures.pop(key, None)
+    token = create_token(user.id, user.org_id, user.role, user.token_version)
+    _set_auth_cookies(response, token)
+    return {"access_token": token, "token_type": "bearer",
             "org_id": user.org_id, "user_id": user.id, "role": user.role}
+
+
+class ChangePasswordIn(BaseModel):
+    current_password: str
+    new_password: str = Field(min_length=10, max_length=200)
+
+
+@app.post("/api/v1/auth/change-password")
+def change_password(body: ChangePasswordIn, response: Response,
+                    db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    if not verify_password(body.current_password, user.password_hash):
+        raise HTTPException(401, "current password incorrect")
+    user.password_hash = hash_password(body.new_password)
+    user.token_version = int(user.token_version or 1) + 1  # revokes every prior token/session
+    append_audit(db, user.org_id, user.id, user.email, "auth.password_changed", "user", user.id)
+    db.commit()
+    token = create_token(user.id, user.org_id, user.role, user.token_version)
+    _set_auth_cookies(response, token)
+    return {"access_token": token, "token_type": "bearer", "org_id": user.org_id,
+            "user_id": user.id, "role": user.role}
+
+
+@app.post("/api/v1/auth/logout")
+def logout(response: Response, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    user.token_version = int(user.token_version or 1) + 1  # revoke all sessions incl. API tokens
+    append_audit(db, user.org_id, user.id, user.email, "auth.logout", "user", user.id)
+    db.commit()
+    _clear_auth_cookies(response)
+    return {"ok": True}
 
 
 @app.get("/api/v1/auth/me")
@@ -183,7 +294,7 @@ def me(user: User = Depends(get_current_user)):
 
 class UserIn(BaseModel):
     email: str
-    password: str = Field(min_length=8)
+    password: str = Field(min_length=10)
     role: str
 
 
@@ -503,10 +614,42 @@ class RunIn(BaseModel):
     rule_id: str
     left_batch_ids: list[str]
     right_batch_ids: list[str]
+    async_mode: bool = False
+
+
+def _execute_run_bg(run_id: str) -> None:
+    """Background execution for async_mode runs (single-node worker via
+    BackgroundTasks; poll GET /runs/{id} for COMPLETED/FAILED)."""
+    from .database import SessionLocal as _SL
+    db = _SL()
+    try:
+        run = db.get(ReconciliationRun, run_id)
+        if not run:
+            return
+        rule = db.get(ReconciliationRule, run.rule_id)
+        left = [db.get(NormalizedTransaction, t) for t in run.left_txn_ids]
+        right = [db.get(NormalizedTransaction, t) for t in run.right_txn_ids]
+        left = [t for t in left if t]; right = [t for t in right if t]
+        totals = run_reconciliation(db, run, left, right, (rule.config if rule else {}) or {})
+        run.status = "COMPLETED"
+        append_audit(db, run.org_id, run.created_by, "system", "run.completed", "reconciliation_run", run.id,
+                     payload={"control_totals": totals, "async": True})
+        db.commit()
+    except Exception as e:
+        try:
+            run = db.get(ReconciliationRun, run_id)
+            if run:
+                run.status = "FAILED"; run.control_totals = {"error": str(e)}
+                db.commit()
+        except Exception:
+            db.rollback()
+    finally:
+        db.close()
 
 
 @app.post("/api/v1/runs", status_code=201)
-def create_run(body: RunIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def create_run(body: RunIn, background: BackgroundTasks,
+               db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     require_role(user, WRITE_ROLES)
     rule = scoped(db, ReconciliationRule, user.org_id, body.rule_id)
     for bid in body.left_batch_ids + body.right_batch_ids:
@@ -526,6 +669,13 @@ def create_run(body: RunIn, db: Session = Depends(get_db), user: User = Depends(
                             left_txn_ids=[t.id for t in left], right_txn_ids=[t.id for t in right],
                             status="RUNNING")
     db.add(run); db.flush()
+    if body.async_mode:
+        append_audit(db, user.org_id, user.id, user.email, "run.started", "reconciliation_run", run.id,
+                     payload={"async": True})
+        db.commit()
+        background.add_task(_execute_run_bg, run.id)
+        return {"id": run.id, "status": "RUNNING", "control_totals": {},
+                "candidate_search_truncated": False}
     try:
         totals = run_reconciliation(db, run, list(left), list(right), rule.config or {})
         run.status = "COMPLETED"
@@ -538,6 +688,24 @@ def create_run(body: RunIn, db: Session = Depends(get_db), user: User = Depends(
     db.commit()
     return {"id": run.id, "status": run.status, "control_totals": run.control_totals,
             "candidate_search_truncated": run.candidate_search_truncated}
+
+
+@app.get("/api/v1/system/metrics")
+def system_metrics(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, ADMIN_ROLES | {"auditor"})
+    org = user.org_id
+    def cnt(model, *conds):
+        q = select(func.count()).select_from(model).where(model.org_id == org, *conds)
+        return db.execute(q).scalar()
+    return {
+        "users": cnt(User),
+        "transactions": cnt(NormalizedTransaction),
+        "import_batches": cnt(ImportBatch),
+        "runs_total": cnt(ReconciliationRun),
+        "runs_finalized": cnt(ReconciliationRun, ReconciliationRun.status == "FINALIZED"),
+        "open_exceptions": cnt(ExceptionCase, ExceptionCase.status.notin_(["RESOLVED", "REJECTED"])),
+        "audit_events": cnt(AuditEvent),
+    }
 
 
 @app.get("/api/v1/runs")
@@ -878,10 +1046,10 @@ def overview(db: Session = Depends(get_db), user: User = Depends(get_current_use
     totals_by_cur = {}
     for cur, amt in db.execute(select(NormalizedTransaction.currency, func.sum(NormalizedTransaction.signed_amount))
                                 .where(NormalizedTransaction.org_id == org).group_by(NormalizedTransaction.currency)).all():
-        totals_by_cur[cur] = str(amt)
+        totals_by_cur[cur] = money_str(amt, cur)  # quantized to currency scale, no DB-scale zeros
     return {"total_transactions": txn_count, "import_batches": batches,
             "confirmed_matched_value_sum_mixed_currencies_note": "sum across currencies is informational only; per-currency totals below are authoritative",
-            "confirmed_matched_value_informational": str(matched_value),
+            "confirmed_matched_value_informational": format(Decimal(matched_value).normalize(), "f"),
             "totals_by_currency": totals_by_cur,
             "open_exceptions": exc_open, "pending_adjustments": pending_adj,
             "pending_suggested_matches": pending_suggested,

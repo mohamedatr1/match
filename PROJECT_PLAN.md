@@ -12,17 +12,18 @@
 | 8 | API + background processing | ⚠️ API done; runs are synchronous/bounded (no worker queue yet — see Known limitations) |
 | 9 | Web application | ✅ Done (React/TS, real API data, all 17 areas as sections; Haze-style theme) |
 | 10 | Reports, exports, metrics | ✅ Done (overview per-currency totals; formula-safe CSV export; real-data charts) |
-| 11 | Security hardening, adversarial + concurrency tests, perf | ⚠️ Adversarial tests done; perf measured (TESTING.md); concurrency mostly via DB constraints + duplicate-finalize guards |
-| 12 | E2E verification, backup/restore, final review | ✅ Live HTTP E2E 25/25 PASS (`scripts/e2e_live.py`); ⚠️ backup/restore documented in OPERATIONS.md, Postgres restore rehearsal **not run** (no Docker/Postgres/winget on this machine) |
+| 11 | Security hardening, adversarial + concurrency tests, perf | ✅ Cookie+CSRF auth, token revocation, login throttling, security headers, audit advisory lock + unique seq, prod-secret fail-fast (all tested); perf measured |
+| 12 | E2E verification, backup/restore, final review | ✅ API E2E + live HTTP E2E 25/25 + Playwright browser smoke; ✅ real PostgreSQL via embedded pgserver (33/33, migrations from empty); ⚠️ backup/restore documented, rehearsal not executed |
 
 ## Verification evidence (this machine, 2026-12-12)
 
-- `python -m pytest backend/tests -q` → **25 passed** (SQLite; same suite runs on real PostgreSQL in CI via `TEST_DATABASE_URL`)
+- `python -m pytest backend/tests -q` → **33 passed** (SQLite); `python scripts/pg_verify.py` → **33 passed on real PostgreSQL** (embedded pgserver, alembic from empty)
 - `alembic upgrade head` from empty DB → 23 tables created
 - `python -m app.seed` → synthetic demo runs end-to-end (6/5/2 rows; residual −9.00 USD explained by fees)
 - `npm run build` (frontend) → passes (tsc + vite)
 - `python scripts/perf.py 5000` → 7.9s; `20000` → 31.0s (local SQLite engine probe)
 - `python scripts/e2e_live.py` vs running server :8011 → **25/25 PASS** (SPA, auth, import, run, approvals, finalize, export, audit)
+- `node frontend/browser_smoke.mjs` (Playwright + Brave) → **ALL PASSED** (cookie login, panels, navigation, logout, no console errors)
 - Login "Not Found" fixed: root cause was a :8000 port collision with an unrelated app; Match now serves API+UI single-origin on :8011 (`scripts/start.ps1` / `start.bat`), with explicit unreachable-API messaging in the UI.
 
 Honest gaps are listed in the final engineering report (§ Known limitations).

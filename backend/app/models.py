@@ -39,6 +39,7 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     role: Mapped[str] = mapped_column(String(32), nullable=False,
         default="read_only")  # owner|admin|import_operator|reconciliation_operator|reviewer|approver|auditor|read_only
+    token_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
@@ -321,7 +322,8 @@ class Approval(Base):
 class AuditEvent(Base):
     """Append-only (application level), hash-chained per organization."""
     __tablename__ = "audit_events"
-    __table_args__ = (Index("ix_audit_org_seq", "org_id", "seq"),)
+    __table_args__ = (Index("ix_audit_org_seq", "org_id", "seq"),
+                      UniqueConstraint("org_id", "seq", name="uq_audit_org_seq"),)
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), nullable=False, index=True)
     seq: Mapped[int] = mapped_column(Integer, nullable=False)

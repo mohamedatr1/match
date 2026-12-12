@@ -1,7 +1,12 @@
 import hashlib, json, uuid
+from contextvars import ContextVar
 from datetime import timezone
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from .models import AuditEvent
+
+# Set by HTTP middleware per request; append_audit picks it up so every audit
+# row for a request shares the caller's X-Request-ID correlation id.
+correlation_id_var: ContextVar[str | None] = ContextVar("match_correlation_id", default=None)
 
 
 def _canon_ts(dt) -> str:
@@ -23,7 +28,16 @@ def _hash(prev, org, seq, actor_label, action, entity_type, entity_id, reason, p
 def append_audit(db, org_id, actor_id, actor_label, action, entity_type="", entity_id="",
                  reason="", payload=None, correlation_id=None):
     payload = payload or {}
-    # seq = max+1 within org (Postgres prod: use advisory lock/sequence; app-level here)
+    if correlation_id is None:
+        correlation_id = correlation_id_var.get()
+    # Serialize chain appends per org on PostgreSQL (transaction-scoped advisory
+    # lock) so concurrent requests cannot fork the hash chain or duplicate seq.
+    # SQLite is single-writer and protected by the transaction itself.
+    try:
+        if db.bind is not None and db.bind.dialect.name == "postgresql":
+            db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": f"match-audit-{org_id}"})
+    except Exception:
+        pass
     last_seq = db.execute(select(func.max(AuditEvent.seq)).where(AuditEvent.org_id == org_id)).scalar() or 0
     prev = db.execute(
         select(AuditEvent.event_hash).where(AuditEvent.org_id == org_id).order_by(AuditEvent.seq.desc())

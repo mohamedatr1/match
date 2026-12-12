@@ -17,5 +17,6 @@ Browser (React/TS, Vite) ──/api──> FastAPI (backend/app/main.py)
 - **Tenant isolation:** every query is scoped by `org_id`; cross-tenant access returns 404 (tested).
 - **Evidence separation:** `SourceRecord` (immutable original) → `NormalizedTransaction` (derived, only on commit) → `MatchGroup/MatchDecision` (decisions). Rules/imports never rewrite evidence.
 - **Runs** snapshot left/right transaction IDs, rule version, and control totals → reproducible; new rule = new run.
-- **Processing:** synchronous bounded engine (candidate/group limits, truncation flagged). Large-file async workers are the documented next step (see OPERATIONS.md), not claimed as done.
+- **Processing:** bounded engine (candidate/group limits, truncation flagged), synchronous by default; `async_mode` runs execute via BackgroundTasks and are polled by run status (single-node worker — swap for an external queue at scale).
+- **HTTP middleware:** request-id (propagated to audit correlation ids), security headers/CSP, duration logging. Auth accepts Bearer (API), API key, or HttpOnly cookie + CSRF (browser).
 - **Frontend:** single operational SPA (no fake data; empty states when the API has none), Haze-style theme (dark sidebar, topbar, hero banner, real-data SVG charts on Overview). In production the API serves the built SPA single-origin (catch-all route last; unknown `/api/*` still returns JSON 404) — canonical ports :8011 (single-origin) / :5174 (Vite dev), chosen to avoid collisions with other local apps.
