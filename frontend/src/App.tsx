@@ -1,22 +1,24 @@
 import { useCallback, useEffect, useState } from "react";
+import {
+  ArrowRightLeft, BadgeCheck, Bell, Database, FileUp, LayoutGrid, LogOut,
+  Scale, ScrollText, Search, Settings as SettingsIcon, SlidersHorizontal, TriangleAlert,
+  type LucideIcon,
+} from "lucide-react";
 import { api, clearToken, fmtAmount, fmtEv, getToken, setToken } from "./api";
 
 type Section = "overview" | "sources" | "imports" | "transactions" | "rules" | "runs" | "exceptions" | "approvals" | "audit" | "settings";
 
-const Icon = ({ d }: { d: string }) => (
-  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={d} /></svg>
-);
-const ICONS: Record<Section, string> = {
-  overview: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
-  sources: "M12 3c4.7 0 8 1.1 8 2.5S16.7 8 12 8 4 6.9 4 5.5 7.3 3 12 3zM4 5.5V12c0 1.4 3.3 2.5 8 2.5s8-1.1 8-2.5V5.5M4 12v6.5c0 1.4 3.3 2.5 8 2.5s8-1.1 8-2.5V12",
-  imports: "M12 15V4m0 0L8 8m4-4 4 4M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",
-  transactions: "M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01",
-  rules: "M5 4h14v16H5zM9 8h6M9 12h6M9 16h4",
-  runs: "M12 3l7 2.6V12c0 4.4-2.9 7.4-7 9-4.1-1.6-7-4.6-7-9V5.6L12 3zm-2.8 9.2 2 2 4-4.2",
-  exceptions: "M12 4 2.5 20h19L12 4zm0 6v4.5m0 2.8h.01",
-  approvals: "M21 12a9 9 0 1 1-2.6-6.4M21 4l-.8 5.2H15M9.5 12.2l2 2 4-4.4",
-  audit: "M6 3h12v18l-3-2-3 2-3-2-3 2V3zm3 5h6M9 12h6",
-  settings: "M12 9.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5zM12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5 5l2.1 2.1M16.9 16.9 19 19M19 5l-2.1 2.1M7.1 16.9 5 19",
+const SECTION_ICONS: Record<Section, LucideIcon> = {
+  overview: LayoutGrid,
+  sources: Database,
+  imports: FileUp,
+  transactions: ArrowRightLeft,
+  rules: SlidersHorizontal,
+  runs: Scale,
+  exceptions: TriangleAlert,
+  approvals: BadgeCheck,
+  audit: ScrollText,
+  settings: SettingsIcon,
 };
 const NAV_GROUPS: { label: string; items: { id: Section; label: string }[] }[] = [
   { label: "Reconciliation", items: [
@@ -68,28 +70,31 @@ export default function App() {
           {NAV_GROUPS.map((g) => (
             <div key={g.label}>
               <div className="nav-group-label">{g.label}</div>
-              {g.items.map((n) => (
-                <button key={n.id} className={section === n.id ? "active" : ""} onClick={() => go(n.id)}>
-                  <Icon d={ICONS[n.id]} />{n.label}
-                </button>
-              ))}
+              {g.items.map((n) => {
+                const NavIcon = SECTION_ICONS[n.id];
+                return (
+                  <button key={n.id} className={section === n.id ? "active" : ""} onClick={() => go(n.id)}>
+                    <NavIcon size={17} strokeWidth={1.8} />{n.label}
+                  </button>
+                );
+              })}
             </div>
           ))}
         </nav>
         <div className="side-foot">
-          <button onClick={() => { clearToken(); setTokenState(null); }}>Sign out</button>
+          <button onClick={() => { clearToken(); setTokenState(null); }}><LogOut size={15} strokeWidth={1.8} /> Sign out</button>
         </div>
       </aside>
       <div className="contentcol">
         <header className="topbar">
-          <span className="crumb"><Icon d={ICONS[section]} />{SECTION_TITLES[section]}</span>
+          <span className="crumb">{(() => { const TopIcon = SECTION_ICONS[section]; return <TopIcon size={17} strokeWidth={1.8} />; })()}{SECTION_TITLES[section]}</span>
           <span className="spacer" />
           <form onSubmit={(e) => { e.preventDefault(); localStorage.setItem("match_txn_q", topSearch); setSection("transactions"); }} role="search">
             <input type="search" placeholder="Search reference…" aria-label="Search transactions" value={topSearch} onChange={(e) => setTopSearch(e.target.value)} />
-            <button type="submit" className="small">Search</button>
+            <button type="submit" className="small"><Search size={14} strokeWidth={1.8} /> Search</button>
           </form>
-          <button className="bell" aria-label={`${openExc} open exceptions`} title="Open exceptions" onClick={() => go("exceptions")}>
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M18 9a6 6 0 1 0-12 0c0 6-2.5 7-2.5 7h17S18 15 18 9zM10 20a2.2 2.2 0 0 0 4 0" /></svg>
+          <button className="bell" aria-label={`${openExc} open exceptions`} title="Exceptions" onClick={() => go("exceptions")}>
+            <Bell size={19} strokeWidth={1.8} />
             {openExc > 0 && <span className="badge">{openExc}</span>}
           </button>
           <span className="userchip"><span className="avatar" aria-hidden="true">{initials}</span>
@@ -132,17 +137,16 @@ function Login({ onLogin }: { onLogin: (t: string) => void }) {
       <div className="login-side">
         <span className="logo">M</span>
         <h1>Match</h1>
-        <p>Financial reconciliation &amp; data integrity for finance operations: exact matches, explained differences, auditable decisions.</p>
+        <p>Reconciliation for finance operations.</p>
         <ul>
-          <li>Original evidence preserved — never rewritten</li>
-          <li>Exact Decimal arithmetic, per-currency controls</li>
-          <li>Ambiguous matches surfaced, never guessed</li>
-          <li>Maker–checker approvals &amp; hash-chained audit</li>
+          <li>Preserved source evidence</li>
+          <li>Exact Decimal controls</li>
+          <li>Maker–checker approvals</li>
+          <li>Hash-chained audit log</li>
         </ul>
       </div>
       <div className="login-main"><form className="login-card" onSubmit={submit}>
       <h1>{mode === "login" ? "Sign in" : "Create organization"}</h1>
-      <p className="muted">Match — financial reconciliation &amp; data integrity</p>
       {err && <div className="err" role="alert">{err}</div>}
       {mode === "register" && (<><label htmlFor="org">Organization</label>
         <input id="org" required value={org} onChange={(e) => setOrg(e.target.value)} /></>)}
@@ -182,11 +186,15 @@ function RunBars({ runs }: { runs: any[] }) {
         const matched = ct.matched_left_count || 0, unmatched = ct.unmatched_left_count || 0;
         const mh = (matched / max) * (base - 18), uh = (unmatched / max) * (base - 18);
         const x = i * colW + colW * 0.22, bw = colW * 0.56;
+        const label = r.created_at
+          ? new Date(r.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric" })
+          : r.id.slice(0, 4);
         return (
           <g key={r.id}>
+            <title>{`Matched ${matched} · Unmatched ${unmatched}`}</title>
             <rect x={x} y={base - mh} width={bw} height={mh} rx="5" fill="#009e7a" />
             <rect x={x} y={base - mh - uh} width={bw} height={uh} rx="5" fill="#f0b429" />
-            <text x={x + bw / 2} y={H - 4} textAnchor="middle" fontSize="11" fill="#75808d">Run {data.length - i}</text>
+            <text x={x + bw / 2} y={H - 4} textAnchor="middle" fontSize="11" fill="#75808d">{label}</text>
           </g>
         );
       })}
@@ -207,8 +215,8 @@ function MatchedDonut({ runs }: { runs: any[] }) {
           strokeDasharray={C} strokeDashoffset={C - (pct / 100) * C} transform="rotate(-90 42 42)" />
         <text x="42" y="47" textAnchor="middle" fontSize="16" fontWeight="700" fill="#16202b">{pct}%</text>
       </svg>
-      <div style={{ fontWeight: 600, marginTop: 4 }}>Latest run matched</div>
-      <div className="muted small">{matched} of {left} source records</div>
+      <div style={{ fontWeight: 600, marginTop: 4 }}>Match rate</div>
+      <div className="muted small">{matched}/{left} · latest run</div>
     </div>
   );
 }
@@ -216,43 +224,46 @@ function MatchedDonut({ runs }: { runs: any[] }) {
 function Overview({ fail, goto, me }: any) {
   const { data, loading } = useLoad<any>(async () => api.get("/api/v1/reports/overview"));
   useEffect(() => { if (!data && !loading) loadOrFail(fail, async () => api.get("/api/v1/reports/overview")); }, []); // eslint-disable-line
-  if (!data) return <><h1>Overview</h1><p className="sub">Loading metrics from the API…</p></>;
+  if (!data) return <><h1>Overview</h1><p className="sub">Loading…</p></>;
   const totals = data.totals_by_currency || {};
-  const name = (me?.email || "there").split("@")[0];
-  const currencyList = Object.keys(totals).join(", ") || "—";
+  const name = (me?.email || "").split("@")[0];
+  const currencyList = Object.keys(totals).join(" · ") || "—";
   return (<>
     <section className="hero">
-      <h1>Welcome back, {name}</h1>
-      <p>You have <b>{data.open_exceptions} open exceptions</b>, <b>{data.pending_suggested_matches} suggested matches</b> awaiting review, and <b>{data.total_transactions} committed transactions</b> ({currencyList}).</p>
-      <button className="hero-cta" onClick={() => goto("runs")}>Open reconciliation runs →</button>
+      <h1>{name ? `Welcome back, ${name}` : "Overview"}</h1>
+      <p>{data.open_exceptions} open exceptions · {data.pending_suggested_matches} awaiting review · {data.total_transactions} transactions · {currencyList}</p>
+      <button className="hero-cta" onClick={() => goto("runs")}>Reconciliation runs</button>
       <svg className="wave" viewBox="0 0 1440 60" preserveAspectRatio="none" aria-hidden="true">
         <path d="M0,40 C240,10 480,55 720,30 C960,5 1200,50 1440,25 L1440,60 L0,60 Z" fill="#ffffff" />
       </svg>
     </section>
     <div className="metrics">
-      <div className="card metric"><div className="label">Committed transactions</div><div className="value">{data.total_transactions}</div><div className="delta">from {data.import_batches} import batches</div></div>
-      <div className="card metric"><div className="label">Open exceptions</div><div className="value">{data.open_exceptions}</div><div className="delta">unmatched · ambiguous · discrepancies</div></div>
-      <div className="card metric"><div className="label">Pending suggested matches</div><div className="value">{data.pending_suggested_matches}</div><div className="delta">awaiting human confirmation</div></div>
-      <div className="card metric"><div className="label">Pending adjustments</div><div className="value">{data.pending_adjustments}</div><div className="delta">maker–checker approval queue</div></div>
+      <div className="card metric"><div className="label">Transactions</div><div className="value">{data.total_transactions}</div></div>
+      <div className="card metric"><div className="label">Import batches</div><div className="value">{data.import_batches}</div></div>
+      <div className="card metric"><div className="label">Open exceptions</div><div className="value">{data.open_exceptions}</div></div>
+      <div className="card metric"><div className="label">Suggested matches</div><div className="value">{data.pending_suggested_matches}</div></div>
+      <div className="card metric"><div className="label">Pending adjustments</div><div className="value">{data.pending_adjustments}</div></div>
     </div>
     <div className="charts">
-      <div className="card"><h2 style={{ marginTop: 0 }}>Matched vs unmatched by run</h2>
+      <div className="card"><div className="row" style={{ justifyContent: "space-between" }}>
+          <h2 style={{ margin: 0 }}>Reconciliation runs</h2>
+          <span className="legend" style={{ marginTop: 0 }}>
+            <span><span className="sw" style={{ background: "#009e7a" }} />Matched</span>
+            <span><span className="sw" style={{ background: "#f0b429" }} />Unmatched</span>
+          </span>
+        </div>
         <RunBars runs={data.recent_runs || []} />
-        <div className="legend"><span><span className="sw" style={{ background: "#009e7a" }} />Matched (source side)</span>
-          <span><span className="sw" style={{ background: "#f0b429" }} />Unmatched</span>
-          <span className="muted">latest 8 runs, oldest → newest</span></div>
       </div>
       <div className="card"><MatchedDonut runs={data.recent_runs || []} /></div>
     </div>
-    <div className="card"><h2 style={{ marginTop: 0 }}>Totals by currency (committed)</h2>
-      <p className="small muted">Computed from committed records only. Different currencies are never summed together.</p>
+    <div className="card"><h2 style={{ marginTop: 0 }}>Totals by currency</h2>
       {Object.keys(totals).length === 0 ? <p className="muted">No committed transactions yet. Import and commit a batch to see totals.</p> :
         <table><thead><tr><th>Currency</th><th className="num">Signed total</th></tr></thead>
           <tbody>{Object.entries(totals).map(([c, v]: any) => <tr key={c}><td>{c}</td><td className="num">{v}</td></tr>)}</tbody></table>}
     </div>
     <div className="card"><h2 style={{ marginTop: 0 }}>Recent reconciliation runs</h2>
       {(data.recent_runs || []).length === 0 ? <p className="muted">No runs yet.</p> :
-        <table><thead><tr><th>Run</th><th>Status</th><th>Control totals (residual by currency)</th></tr></thead>
+        <table><thead><tr><th>Run</th><th>Status</th><th>Residual by currency</th></tr></thead>
           <tbody>{data.recent_runs.map((r: any) => <tr key={r.id}><td className="mono">{r.id.slice(0, 8)}…</td>
             <td><span className={pillClass(r.status)}>{r.status}</span></td>
             <td className="evidence">{fmtEv(r.control_totals?.residual_by_currency)}</td></tr>)}</tbody></table>}
@@ -273,7 +284,6 @@ function Sources({ fail, ok }: any) {
   const DEFAULT_CFG = { column_mapping: { external_reference: "reference", amount: "amount", currency: "currency", transaction_type: "type", transaction_date: "date", fee_amount: "fee", related_reference: "related_ref" }, date_format: "%Y-%m-%d", decimal_separator: ".", thousands_separator: ",", required_columns: ["external_reference", "amount", "currency", "transaction_date"] };
   return (<>
     <h1>Data Sources &amp; Import Profiles</h1>
-    <p className="sub">Financial accounts and versioned import profiles. A profile fixes column mappings, date format, and decimal/thousands separators explicitly — values are never guessed.</p>
     <div className="grid2">
       <div className="card"><h2 style={{ marginTop: 0 }}>Accounts</h2>
         <form onSubmit={async (e) => { e.preventDefault(); const r = await loadOrFail(fail, () => api.post("/api/v1/accounts", { name: acctName, account_type: acctType })); if (r) { ok("Account created"); setAcctName(""); load(); } }}>
@@ -289,7 +299,7 @@ function Sources({ fail, ok }: any) {
           <label className="fl" htmlFor="pa">Account</label><select id="pa" required value={profAcct} onChange={(e) => setProfAcct(e.target.value)} style={{ width: "100%" }}>
             <option value="">Select…</option>{accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</select>
           <label className="fl" htmlFor="pn">Profile name</label><input id="pn" required value={profName} onChange={(e) => setProfName(e.target.value)} style={{ width: "100%" }} />
-          <p className="small muted">Default mapping expects headers: reference, amount, currency, type, date, fee, related_ref.</p>
+          <p className="small muted">Headers: reference, amount, currency, type, date, fee, related_ref</p>
           <p><button className="primary">Create profile</button></p></form>
         <table><thead><tr><th>Name</th><th>Version</th></tr></thead><tbody>
           {profiles.map((p) => <tr key={p.id}><td>{p.name}</td><td>v{p.version}</td></tr>)}</tbody></table>
@@ -311,7 +321,6 @@ function Imports({ fail, ok }: any) {
   const viewRows = async (b: any) => { setSel(b); const r = await loadOrFail(fail, () => api.get(`/api/v1/imports/${b.id}/rows?size=200`)); if (r) setRows(r.items || []); };
   return (<>
     <h1>Import Batches</h1>
-    <p className="sub">Upload CSV or XLSX. Files are checksummed, stored as original evidence, and staged: nothing becomes a transaction until an authorized second operator commits the batch.</p>
     <div className="card"><h2 style={{ marginTop: 0 }}>Upload</h2>
       <form onSubmit={async (e) => { e.preventDefault(); const fd = new FormData(e.currentTarget as HTMLFormElement);
         const r = await loadOrFail(fail, () => api.postForm("/api/v1/imports", fd));
@@ -335,7 +344,7 @@ function Imports({ fail, ok }: any) {
       {batches.length === 0 && <p className="muted">No batches yet.</p>}
     </div>
     {sel && <div className="card"><h2 style={{ marginTop: 0 }}>Staged rows — {sel.original_filename}</h2>
-      <p className="small muted">Original evidence, exactly as imported. Invalid rows stay here with reasons and are never silently dropped.</p>
+      <p className="small muted">Original rows · invalid rows retained with reasons</p>
       <table><thead><tr><th>Row</th><th>Valid</th><th>Duplicate?</th><th>Raw evidence</th><th>Validation errors</th></tr></thead>
         <tbody>{rows.map((r) => <tr key={r.id}><td>{r.row_number}</td><td>{r.is_valid ? "Yes" : "No"}</td><td>{r.duplicate_candidate ? "Candidate" : "—"}</td>
           <td className="evidence">{fmtEv(r.raw)}</td><td className="evidence">{(r.validation_errors || []).join("; ") || "—"}</td></tr>)}</tbody></table>
@@ -351,7 +360,6 @@ function Transactions({ fail }: any) {
   useEffect(() => { load(1, initialQ()); }, []); // eslint-disable-line
   return (<>
     <h1>Transactions</h1>
-    <p className="sub">Normalized transactions derived from committed imports. Original amount text is preserved alongside the normalized Decimal value.</p>
     <div className="row" style={{ marginBottom: 12 }}>
       <input placeholder="Search reference…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search reference" />
       <button onClick={() => { setPage(1); load(1, q); }}>Search</button>
@@ -378,7 +386,6 @@ function Rules({ fail, ok }: any) {
   useEffect(() => { load(); }, []); // eslint-disable-line
   return (<>
     <h1>Reconciliation Rules</h1>
-    <p className="sub">Rules are immutable versions. Changing tolerances creates a new version and a new run — finalized runs never change.</p>
     <div className="card"><form onSubmit={async (e) => { e.preventDefault();
       const version = rules.filter((r) => r.name === name).length + 1;
       const r = await loadOrFail(fail, () => api.post("/api/v1/rules", { name, version, config: { date_tolerance_days: Number(tol), auto_confirm_exact: true, max_group_size: 4, candidate_search_limit: 20000 } }));
@@ -410,7 +417,6 @@ function Runs({ fail, ok }: any) {
   const committed = batches;
   return (<>
     <h1>Runs &amp; Matches</h1>
-    <p className="sub">Deterministic engine: exact 1:1, fee-adjusted, refund/reversal linkage, bounded grouped settlement. Ambiguous candidates are never auto-confirmed; partial/grouped matches require human confirmation.</p>
     <div className="card"><h2 style={{ marginTop: 0 }}>New run</h2>
       <div className="grid2">
         <div><h3>Left side (source)</h3>{committed.map((b) => <label key={b.id} className="row" style={{ display: "flex" }}>
@@ -439,7 +445,7 @@ function Runs({ fail, ok }: any) {
       {runs.length === 0 && <p className="muted">No runs yet.</p>}
     </div>
     {sel && <div className="card"><h2 style={{ marginTop: 0 }}>Match groups — run {sel.id.slice(0, 8)}…</h2>
-      <p className="small muted">Control totals: left {sel.control_totals?.left_totals_by_currency ? fmtEv(sel.control_totals.left_totals_by_currency) : "—"} vs right {sel.control_totals?.right_totals_by_currency ? fmtEv(sel.control_totals.right_totals_by_currency) : "—"}. Every group shows its evidence.</p>
+      <p className="small muted">Left {sel.control_totals?.left_totals_by_currency ? fmtEv(sel.control_totals.left_totals_by_currency) : "—"} · Right {sel.control_totals?.right_totals_by_currency ? fmtEv(sel.control_totals.right_totals_by_currency) : "—"}</p>
       <table><thead><tr><th>Classification</th><th>Status</th><th>Cur</th><th className="num">Left</th><th className="num">Right</th><th className="num">Fee</th><th>Evidence</th><th>Decision</th></tr></thead>
         <tbody>{matches.map((m) => <tr key={m.id}><td>{m.classification}</td><td><span className={pillClass(m.status)}>{m.status}</span></td><td>{m.currency}</td>
           <td className="num">{m.left_total}</td><td className="num">{m.right_total}</td><td className="num">{m.fee_total}</td>
@@ -463,7 +469,6 @@ function Exceptions({ fail, ok }: any) {
   const act = async (fn: () => Promise<any>, note: string) => { const r = await loadOrFail(fail, fn); if (r) { ok(note); load(); } };
   return (<>
     <h1>Exceptions</h1>
-    <p className="sub">Unmatched, ambiguous, fee/amount/date discrepancies, currency mismatches and duplicate candidates. Nothing is hidden; resolved items remain in history and reopening is audited.</p>
     <div className="row" style={{ marginBottom: 10 }}>
       <select value={status} onChange={(e) => setStatus(e.target.value)} aria-label="Status filter">
         <option value="">All statuses</option>{["OPEN", "ASSIGNED", "UNDER_REVIEW", "WAITING_FOR_INFORMATION", "RESOLVED", "REJECTED", "REOPENED"].map((s) => <option key={s}>{s}</option>)}</select>
@@ -489,7 +494,6 @@ function Approvals({ fail, ok }: any) {
   useEffect(() => { load(); }, []); // eslint-disable-line
   return (<>
     <h1>Approvals &amp; Adjustments</h1>
-    <p className="sub">Adjustments are separate, typed records — original evidence is never edited to force a balance. Maker–checker: the author cannot approve their own adjustment (enforced on the backend).</p>
     <div className="card"><h2 style={{ marginTop: 0 }}>New adjustment</h2>
       <form onSubmit={async (e) => { e.preventDefault(); const r = await loadOrFail(fail, () => api.post("/api/v1/adjustments", { amount, currency, reason })); if (r) { ok("Adjustment created, pending approval."); setAmount(""); setReason(""); load(); } }}>
         <div className="row"><input required placeholder="Amount (decimal)" value={amount} onChange={(e) => setAmount(e.target.value)} aria-label="Amount" />
@@ -511,7 +515,7 @@ function Audit({ fail }: any) {
   useEffect(() => { load(1); }, []); // eslint-disable-line
   return (<>
     <h1>Audit History</h1>
-    <p className="sub">Append-only, hash-chained per organization (application level). Verification recomputes the chain; a privileged database administrator could still rewrite storage without external tamper-resistant anchoring — see SECURITY.md.</p>
+    <p className="sub">Hash-chained audit log</p>
     <p><button className="primary" onClick={async () => { const r = await loadOrFail(fail, () => api.get("/api/v1/audit/verify")); if (r) setVerify(r); }}>Verify audit chain</button>
       {verify && <span className={pillClass(verify.ok ? "CONFIRMED" : "AMBIGUOUS")} style={{ marginLeft: 10 }}>{verify.ok ? `Chain intact · ${verify.checked} events` : `FAILED: ${verify.reason}`}</span>}</p>
     <div className="card" style={{ padding: 0, overflowX: "auto" }}>
@@ -534,7 +538,6 @@ function Settings({ fail, ok }: any) {
   useEffect(() => { load(); }, []); // eslint-disable-line
   return (<>
     <h1>Organization &amp; Users</h1>
-    <p className="sub">Roles: owner, admin, import_operator, reconciliation_operator, reviewer, approver, auditor, read_only. Authorization is enforced on the backend for every endpoint.</p>
     {me && <div className="card"><h2 style={{ marginTop: 0 }}>Signed in as</h2><p className="evidence">{me.email} · role {me.role} · org <span className="mono">{me.org_id}</span></p></div>}
     <div className="card"><h2 style={{ marginTop: 0 }}>Create user (admins/owners)</h2>
       <form onSubmit={async (e) => { e.preventDefault(); const r = await loadOrFail(fail, () => api.post("/api/v1/users", { email, password: pw, role })); if (r) { ok("User created."); setEmail(""); setPw(""); load(); } }}>

@@ -4,7 +4,8 @@
   --border: #e3e8ee; --muted: #75808d; --accent: #009e7a; --accent-dark: #007d61;
   --sidebar: #0d1622; --sidebar2: #131f2e; --sidebar-text: #93a3b5;
   --ok: #009e7a; --warn: #b7791f; --bad: #d64545; --radius: 16px;
-  font-family: Inter, "Segoe UI", system-ui, -apple-system, sans-serif; color: var(--ink);
+  font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif; color: var(--ink);
+  -webkit-font-smoothing: antialiased; letter-spacing: -0.005em;
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); font-size: 14px; line-height: 1.45; }

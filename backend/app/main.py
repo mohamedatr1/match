@@ -885,7 +885,11 @@ def overview(db: Session = Depends(get_db), user: User = Depends(get_current_use
             "totals_by_currency": totals_by_cur,
             "open_exceptions": exc_open, "pending_adjustments": pending_adj,
             "pending_suggested_matches": pending_suggested,
-            "recent_runs": [{"id": r.id, "status": r.status, "control_totals": r.control_totals} for r in runs]}
+            "recent_runs": [{"id": r.id, "status": r.status, "control_totals": r.control_totals,
+                             "created_at": r.created_at.isoformat() if r.created_at else None,
+                             "left_count": (r.control_totals or {}).get("left_count"),
+                             "matched_left_count": (r.control_totals or {}).get("matched_left_count"),
+                             "unmatched_left_count": (r.control_totals or {}).get("unmatched_left_count")} for r in runs]}
 
 
 @app.get("/api/v1/runs/{run_id}/export.csv")
