@@ -942,7 +942,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - run: pip install -r backend/requirements.txt
+      - run: pip install -r backend/requirements.txt -r backend/requirements-dev.txt
       - name: Alembic upgrade from empty database (Postgres)
         working-directory: backend
         env: { DATABASE_URL: "postgresql+psycopg://postgres:testpass@localhost:5432/match_test" }
