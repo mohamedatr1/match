@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "all_project_match.md"
 
-EXCLUDE_DIRS = {".venv", "node_modules", "dist", ".git", "__pycache__", ".pytest_cache", "storage"}
+EXCLUDE_DIRS = {".venv", "node_modules", "dist", ".git", "__pycache__", ".pytest_cache", "storage", ".tools", ".wal-drill"}
 EXCLUDE_NAMES = {"all_project_match.md", "package-lock.json", ".env"}
 EXCLUDE_SUFFIXES = {".pyc", ".db", ".png", ".jpg", ".jpeg", ".ico", ".woff", ".woff2", ".ttf", ".zip", ".sqlite", ".sqlite3"}
 TEXT_SUFFIXES = {".md", ".py", ".ts", ".tsx", ".js", ".mjs", ".css", ".html", ".json",

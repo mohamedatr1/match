@@ -20,7 +20,8 @@ class RedisJobQueue:
             self.client = client
         else:
             import redis
-            self.client = redis.Redis.from_url(url or os.environ["REDIS_URL"], decode_responses=True)
+            # protocol=2: RESP3 HELLO handshake is rejected by Redis < 6.
+            self.client = redis.Redis.from_url(url or os.environ["REDIS_URL"], decode_responses=True, protocol=2)
 
     def enqueue(self, job_id: str) -> None:
         self.client.lpush(QUEUE_KEY, job_id)

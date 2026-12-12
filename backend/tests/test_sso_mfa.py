@@ -173,11 +173,19 @@ def test_mfa_setup_login_recovery_and_disable(client, owner):
 def test_redis_queue_transport_and_worker(client, owner):
     import sys, os
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-    import fakeredis
     from app.queue import RedisJobQueue
     from app.worker import process_next
-    fake = fakeredis.FakeRedis(decode_responses=True)
-    q = RedisJobQueue(client=fake)
+    import os as _os
+    if _os.environ.get("REDIS_URL"):
+        # REAL Redis server (e.g. local redis-server.exe on :6399 db 15)
+        import redis as _redis
+        _real = _redis.Redis.from_url(_os.environ["REDIS_URL"], decode_responses=True, protocol=2)
+        _real.flushdb()
+        q = RedisJobQueue(client=_real)
+        print("queue test against REAL redis:", _os.environ["REDIS_URL"])
+    else:
+        import fakeredis
+        q = RedisJobQueue(client=fakeredis.FakeRedis(decode_responses=True))
     q.enqueue("job-123")
     assert q.depth() == 1
     assert q.dequeue(timeout=1) == "job-123"
@@ -198,4 +206,12 @@ def test_redis_queue_transport_and_worker(client, owner):
     assert process_next(worker_id="queue-test", queue=q) is True
     run = client.get(f"/api/v1/runs/{r.json()['id']}", headers=owner["headers"]).json()
     assert run["status"] == "COMPLETED" and run["control_totals"]["matched_left_count"] == 1, run
+    # Duplicate delivery (API auto-enqueue + manual enqueue, or redelivery):
+    # draining the duplicate must be a harmless no-op with no duplicate groups.
+    for _ in range(3):
+        if q.depth() == 0:
+            break
+        process_next(worker_id="queue-test", queue=q)
     assert q.depth() == 0
+    ms = client.get(f"/api/v1/runs/{r.json()['id']}/matches?size=500", headers=owner["headers"]).json()["items"]
+    assert len(ms) == 1, ms
