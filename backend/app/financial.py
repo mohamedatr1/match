@@ -1,29 +1,39 @@
 """Exact financial arithmetic + currency metadata service.
 
-Single source of truth for currency scales is the ``currencies`` DB table
-(versioned rows). Write paths (import, adjustments) MUST validate through the
-DB-backed scale lookup (`load_currency_scales` / `currency_scale(code, db=...)`).
-`SEED_MINOR_UNITS` below is only (a) bootstrap data inserted into the table at
-startup/migration if missing, and (b) a display-formatting fallback for values
-already validated at write time. Scales are ISO 4217 minor units.
+PRECISION CONTRACT (single contract for app + database + exports):
+- Database: NUMERIC(38,10) — at most 38 significant digits, scale ≤ 10,
+  at most 28 integer digits. We never promise more than the DB can store.
+- Currency scales (DB `currencies` table, ISO 4217): 0, 2, or 3 minor units.
+- Inputs: exact representability at the currency scale is REQUIRED
+  (reject, never round) and integer digits ≤ 28, total significant digits ≤ 38.
+- Arithmetic: all financial math runs under FINANCIAL_CONTEXT (prec=50,
+  ROUND_HALF_UP) via localcontext — never the ambient prec-28 default, which
+  would silently round 30-digit amounts and raise InvalidOperation on quantize.
+- Rounding exists ONLY at defined boundaries: quantize_money() for derived
+  display/totals of already-validated values. Evidence is never rounded.
+
+Single source of truth for scales is the `currencies` DB table (versioned).
+`SEED_MINOR_UNITS` is bootstrap data inserted at startup if missing, plus a
+display-formatting fallback for already-validated values.
 """
 from __future__ import annotations
 import re
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 
 SEED_MINOR_UNITS: dict[str, int] = {
     "USD": 2, "EUR": 2, "GBP": 2, "CHF": 2, "CAD": 2, "AUD": 2, "NZD": 2,
     "JPY": 0, "KRW": 0, "VND": 0, "BHD": 3, "JOD": 3, "KWD": 3, "OMR": 3, "TND": 3,
     "INR": 2, "BRL": 2, "MXN": 2, "SGD": 2, "HKD": 2, "ZAR": 2, "PLN": 2,
     "SEK": 2, "NOK": 2, "DKK": 2, "CZK": 2, "HUF": 2, "ILS": 2,
-    # MENA / target markets (ISO 4217 minor units)
     "AED": 2, "SAR": 2, "QAR": 2, "DZD": 2, "EGP": 2, "MAD": 2, "TRY": 2, "CNY": 2,
 }
-# Backwards-compatible alias (startup seeding).
 CURRENCY_MINOR_UNITS = SEED_MINOR_UNITS
 CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 METADATA_PROVENANCE = "ISO 4217 minor units (seed v1)"
-MAX_SIGNIFICANT_DIGITS = 38  # NUMERIC(38,10) column bound
+MAX_SIGNIFICANT_DIGITS = 38
+MAX_INTEGER_DIGITS = 28  # NUMERIC(38,10): 38 - 10
+MAX_SCALE_DIGITS = 10
+FINANCIAL_CONTEXT = Context(prec=50, rounding=ROUND_HALF_UP)
 
 
 class FinancialError(ValueError):
@@ -63,20 +73,39 @@ def currency_scale(code: str, db=None, scales: dict | None = None) -> int:
     return SEED_MINOR_UNITS[code]
 
 
-def quantize_money(value: Decimal, currency: str, db=None, scales: dict | None = None) -> Decimal:
-    """Quantize to minor units (ROUND_HALF_UP).
+def _integer_digits(v: Decimal) -> int:
+    if v == 0:
+        return 0
+    return max(v.adjusted() + 1, 0)
 
-    ONLY for derived display/totals of already-validated amounts. Raw evidence
-    must go through validate_amount_for_currency(), which rejects instead."""
+
+def _check_capacity(v: Decimal) -> None:
+    if not isinstance(v, Decimal) or not v.is_finite():
+        raise FinancialError(f"amount must be a finite Decimal: {v!r}")
+    if _integer_digits(v) > MAX_INTEGER_DIGITS:
+        raise FinancialError(f"amount {v} exceeds supported integer digits ({MAX_INTEGER_DIGITS} for NUMERIC(38,10))")
+    if len(v.as_tuple().digits) > MAX_SIGNIFICANT_DIGITS:
+        raise FinancialError(f"amount {v} exceeds supported precision ({MAX_SIGNIFICANT_DIGITS} significant digits)")
+    if -v.as_tuple().exponent > MAX_SCALE_DIGITS:
+        raise FinancialError(f"amount {v} exceeds supported scale ({MAX_SCALE_DIGITS} fractional digits)")
+
+
+def quantize_money(value: Decimal, currency: str, db=None, scales: dict | None = None) -> Decimal:
+    """Quantize to minor units (ROUND_HALF_UP) under FINANCIAL_CONTEXT.
+    ONLY for derived display/totals of already-validated amounts."""
     if isinstance(value, float):
         raise FinancialError("float is forbidden for financial amounts")
-    q = Decimal(1).scaleb(-currency_scale(currency, db=db, scales=scales))
-    return Decimal(value).quantize(q, rounding=ROUND_HALF_UP)
+    v = Decimal(value)
+    _check_capacity(v)
+    scale = currency_scale(currency, db=db, scales=scales)
+    q = Decimal(1).scaleb(-scale)
+    with localcontext(FINANCIAL_CONTEXT):
+        return v.quantize(q, rounding=ROUND_HALF_UP)
 
 
-def _check_overflow(v: Decimal) -> None:
-    if len(v.as_tuple().digits) > MAX_SIGNIFICANT_DIGITS or abs(v) >= Decimal(10) ** 38:
-        raise FinancialError(f"amount {v} exceeds NUMERIC(38) capacity")
+def financial_subtract(a: Decimal, b: Decimal) -> Decimal:
+    with localcontext(FINANCIAL_CONTEXT):
+        return Decimal(a) - Decimal(b)
 
 
 def parse_decimal_text(text: object, *, decimal_sep: str = ".", thousands_sep: str = ",") -> Decimal:
@@ -87,6 +116,8 @@ def parse_decimal_text(text: object, *, decimal_sep: str = ".", thousands_sep: s
     if isinstance(text, float):
         raise FinancialError("float input forbidden; pass source text or Decimal")
     if isinstance(text, Decimal):
+        if not text.is_finite():
+            raise FinancialError("amount must be finite (NaN/Infinity rejected)")
         return text
     if isinstance(text, int):
         return Decimal(text)
@@ -96,7 +127,7 @@ def parse_decimal_text(text: object, *, decimal_sep: str = ".", thousands_sep: s
     if not s:
         raise FinancialError("empty amount")
     neg = False
-    if s.startswith("(") and s.endswith(")"):  # accounting negative
+    if s.startswith("(") and s.endswith(")"):
         neg = True
         s = s[1:-1].strip()
     if s[0] in "+-":
@@ -117,13 +148,13 @@ def parse_decimal_text(text: object, *, decimal_sep: str = ".", thousands_sep: s
 
 def validate_amount_for_currency(text: object, currency: str, *, decimal_sep=".", thousands_sep=",",
                                  db=None, scales: dict | None = None) -> Decimal:
-    """Parse and REQUIRE exact representability at the currency scale.
-    No silent rounding of evidence or adjustments — ever."""
+    """Parse and REQUIRE exact representability + DB capacity. No silent rounding."""
     v = parse_decimal_text(text, decimal_sep=decimal_sep, thousands_sep=thousands_sep)
-    _check_overflow(v)
+    _check_capacity(v)
     scale = currency_scale(currency, db=db, scales=scales)
     q = Decimal(1).scaleb(-scale)
-    quantized = v.quantize(q, rounding=ROUND_HALF_UP)
+    with localcontext(FINANCIAL_CONTEXT):
+        quantized = v.quantize(q, rounding=ROUND_HALF_UP)
     if quantized != v:
         raise FinancialError(
             f"amount {v} is not representable in {currency} (scale {scale}); refusing silent rounding")
@@ -132,10 +163,11 @@ def validate_amount_for_currency(text: object, currency: str, *, decimal_sep="."
 
 def sum_by_currency(items) -> dict[str, Decimal]:
     out: dict[str, Decimal] = {}
-    for amt, cur in items:
-        if isinstance(amt, float):
-            raise FinancialError("float in sum")
-        out[cur] = out.get(cur, Decimal(0)) + Decimal(amt)
+    with localcontext(FINANCIAL_CONTEXT):
+        for amt, cur in items:
+            if isinstance(amt, float):
+                raise FinancialError("float in sum")
+            out[cur] = out.get(cur, Decimal(0)) + Decimal(amt)
     return out
 
 

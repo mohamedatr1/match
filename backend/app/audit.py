@@ -43,7 +43,7 @@ def append_audit(db, org_id, actor_id, actor_label, action, entity_type="", enti
     prev = "0" * 64
     # Retry on seq collisions (concurrent appends on SQLite / raced writers):
     # UNIQUE(org_id, seq) in the DB is the ultimate guard; each retry recomputes.
-    for _attempt in range(5):
+    for _attempt in range(10):
         last_seq = db.execute(select(func.max(AuditEvent.seq)).where(AuditEvent.org_id == org_id)).scalar() or 0
         prev = db.execute(
             select(AuditEvent.event_hash).where(AuditEvent.org_id == org_id).order_by(AuditEvent.seq.desc())

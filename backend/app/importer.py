@@ -7,7 +7,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from sqlalchemy import select
-from .financial import (CURRENCY_RE, FinancialError, load_currency_scales,
+from .financial import (CURRENCY_RE, FinancialError, financial_subtract, load_currency_scales,
                         parse_decimal_text, validate_amount_for_currency)
 from .models import ImportBatch, ImportProfile, NormalizedTransaction, SourceRecord
 
@@ -278,7 +278,7 @@ def commit_batch(db, batch: ImportBatch, actor_id: str) -> int:
         if norm is None:
             continue
         fee = norm["fee_amount"]
-        net = (norm["signed_amount"] - fee) if (fee is not None and norm["signed_amount"] >= 0) else norm["signed_amount"]
+        net = financial_subtract(norm["signed_amount"], fee) if (fee is not None and norm["signed_amount"] >= 0) else norm["signed_amount"]
         db.add(NormalizedTransaction(
             org_id=batch.org_id, account_id=batch.account_id, source_record_id=rec.id,
             import_batch_id=batch.id, external_reference=norm["external_reference"],

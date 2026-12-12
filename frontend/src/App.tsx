@@ -535,6 +535,9 @@ function Runs({ fail, ok }: any) {
     const e = await loadOrFail(fail, () => api.get(`/api/v1/runs/${run.id}/exceptions?size=500`)); if (e) setExc(e.items || []);
     const d = await loadOrFail(fail, () => api.get(`/api/v1/runs/${run.id}`)); if (d) setSel(d); };
   const acted = async (fn: () => Promise<any>, note: string) => { const r = await loadOrFail(fail, fn); if (r) { ok(note); if (sel) open(sel); load(); return r; } };
+  const [selMap, setSelMap] = useState<Record<string, string[]>>({});
+  const toggleSel = (gid: string, tid: string) =>
+    setSelMap((prev) => { const cur = prev[gid] || []; return { ...prev, [gid]: cur.includes(tid) ? cur.filter((x) => x !== tid) : [...cur, tid] }; });
   const toggle = (setter: any, arr: string[], id: string) => setter(arr.includes(id) ? arr.filter((x) => x !== id) : [...arr, id]);
   const committed = batches;
   return (<>
@@ -577,9 +580,28 @@ function Runs({ fail, ok }: any) {
         <tbody>{matches.map((m) => <tr key={m.id}><td>{m.classification}</td><td><span className={pillClass(m.status)}>{m.status}</span></td><td>{m.currency}</td>
           <td className="num">{m.left_total}</td><td className="num">{m.right_total}</td><td className="num">{m.fee_total}</td>
           <td className="evidence">{fmtEv(m.evidence)}</td>
-          <td>{(m.status === "SUGGESTED" || m.status === "AMBIGUOUS") && <div className="row">
-            <button className="small" onClick={() => acted(() => api.post(`/api/v1/matches/${m.id}/confirm`, { reason: "evidence reviewed in UI" }), "Match confirmed.")}>Confirm</button>
-            <button className="small" onClick={() => acted(() => api.post(`/api/v1/matches/${m.id}/reject`, { reason: "rejected after review" }), "Match rejected.")}>Reject</button></div>}</td></tr>)}
+          <td>{(m.status === "SUGGESTED" || m.status === "AMBIGUOUS") && <div>
+            {m.status === "AMBIGUOUS" && <div className="evidence" style={{ marginBottom: 6 }}>
+              <div className="muted small">Select the actual allocation:</div>
+              {(m.members || []).map((mem: any) => (
+                <label key={mem.transaction_id} className="row" style={{ display: "flex" }}>
+                  <input type="checkbox" checked={(selMap[m.id] || []).includes(mem.transaction_id)}
+                    onChange={() => toggleSel(m.id, mem.transaction_id)} />
+                  {mem.side === "left" ? "Source" : "Settlement"} · {mem.external_reference} · {mem.amount} {mem.currency}
+                </label>
+              ))}
+            </div>}
+            <div className="row">
+            <button className="small" onClick={() => {
+              const chosen = selMap[m.id] || [];
+              const body = m.status === "AMBIGUOUS"
+                ? { reason: "manual allocation selection",
+                    selected_left_ids: (m.members || []).filter((x: any) => x.side === "left" && chosen.includes(x.transaction_id)).map((x: any) => x.transaction_id),
+                    selected_right_ids: (m.members || []).filter((x: any) => x.side === "right" && chosen.includes(x.transaction_id)).map((x: any) => x.transaction_id) }
+                : { reason: "evidence reviewed in UI" };
+              acted(() => api.post(`/api/v1/matches/${m.id}/confirm`, body), "Match confirmed.");
+            }}>Confirm</button>
+            <button className="small" onClick={() => acted(() => api.post(`/api/v1/matches/${m.id}/reject`, { reason: "rejected after review" }), "Match rejected.")}>Reject</button></div></div>}</td></tr>)}
         </tbody></table>
       {matches.length === 0 && <p className="muted">No match groups.</p>}
       <h3>Exceptions in this run ({exc.length})</h3>

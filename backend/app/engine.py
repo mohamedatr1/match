@@ -3,12 +3,14 @@ Ambiguity is surfaced, never resolved by guessing."""
 from __future__ import annotations
 import itertools
 from collections import defaultdict
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
 from sqlalchemy import select
-from .financial import load_currency_scales, quantize_money
-from .models import (ExceptionCase, MatchCandidate, MatchDecision, MatchGroup,
+from .financial import FINANCIAL_CONTEXT, load_currency_scales, quantize_money
+from .models import (ExceptionCase, MatchAllocation, MatchCandidate, MatchDecision, MatchGroup,
                      MatchGroupMember, NormalizedTransaction, ReconciliationRun)
+
+ENGINE_VERSION = "2.0.0"
 
 COMPATIBLE = {
     ("payment", "settlement"), ("payment", "payout"), ("payment", "payment"),
@@ -55,6 +57,14 @@ def _group_search(target: Decimal, candidates: list, max_size: int, limit: int):
 
 
 def run_reconciliation(db, run: ReconciliationRun, left: list, right: list, rule_cfg: dict) -> dict:
+    # All engine arithmetic runs under the financial precision contract
+    # (prec=50) — never the ambient prec-28 context that would silently
+    # round 30-digit amounts or raise InvalidOperation on quantize.
+    with localcontext(FINANCIAL_CONTEXT):
+        return _run_reconciliation_inner(db, run, left, right, rule_cfg)
+
+
+def _run_reconciliation_inner(db, run: ReconciliationRun, left: list, right: list, rule_cfg: dict) -> dict:
     org_id = run.org_id
     tol_days = int(rule_cfg.get("date_tolerance_days", 3))
     ref_mode = rule_cfg.get("reference_normalization", "trim")
@@ -91,9 +101,17 @@ def run_reconciliation(db, run: ReconciliationRun, left: list, right: list, rule
         for t in ltxns:
             db.add(MatchGroupMember(org_id=org_id, run_id=run.id, group_id=g.id, transaction_id=t.id, side="left"))
             matched_left.add(t.id); cat_l.add(t.id)
+            if status == "CONFIRMED":
+                db.add(MatchAllocation(org_id=org_id, run_id=run.id, group_id=g.id,
+                                       transaction_id=t.id, side="left",
+                                       amount=t.signed_amount, currency=t.currency))
         for t in rtxns:
             db.add(MatchGroupMember(org_id=org_id, run_id=run.id, group_id=g.id, transaction_id=t.id, side="right"))
             matched_right.add(t.id); cat_r.add(t.id)
+            if status == "CONFIRMED":
+                db.add(MatchAllocation(org_id=org_id, run_id=run.id, group_id=g.id,
+                                       transaction_id=t.id, side="right",
+                                       amount=t.signed_amount, currency=t.currency))
         if status == "CONFIRMED" and classification == "EXACT_1_1":
             db.add(MatchDecision(org_id=org_id, group_id=g.id, actor_id=run.created_by,
                                  action="auto_confirm", reason="all mandatory exact conditions satisfied",
@@ -405,6 +423,13 @@ def _fees_by_currency(txns, scales):
 
 def _control_totals(left, right, confirmed_left, confirmed_right, pending_left, pending_right,
                     ambiguous_left, ambiguous_right, scales) -> dict:
+    with localcontext(FINANCIAL_CONTEXT):
+        return _control_totals_inner(left, right, confirmed_left, confirmed_right, pending_left, pending_right,
+                                     ambiguous_left, ambiguous_right, scales)
+
+
+def _control_totals_inner(left, right, confirmed_left, confirmed_right, pending_left, pending_right,
+                          ambiguous_left, ambiguous_right, scales) -> dict:
     lp = _partition(left, confirmed_left, pending_left, ambiguous_left)
     rp = _partition(right, confirmed_right, pending_right, ambiguous_right)
     lb = {t.currency: Decimal(0) for t in left}
@@ -440,21 +465,40 @@ def _control_totals(left, right, confirmed_left, confirmed_right, pending_left, 
 
 
 def recompute_run_totals(db, run: ReconciliationRun) -> dict:
-    """Recompute control totals from PERSISTED group statuses (after manual
-    confirm/reject). Engine-time totals are the execution snapshot; this keeps
-    persisted totals consistent with current human decisions."""
+    """Recompute control totals from PERSISTED allocations + group statuses.
+
+    Confirmed = transactions with a MatchAllocation row (explicit, validated
+    selection). Legacy CONFIRMED groups predating allocations fall back to
+    membership. Unselected members of a manually-confirmed AMBIGUOUS group
+    remain AMBIGUOUS (unresolved alternatives), never confirmed."""
     from .models import MatchGroupMember as _Member
     left = [t for t in (db.get(NormalizedTransaction, tid) for tid in (run.left_txn_ids or [])) if t]
     right = [t for t in (db.get(NormalizedTransaction, tid) for tid in (run.right_txn_ids or [])) if t]
     groups = db.execute(select(MatchGroup).where(MatchGroup.run_id == run.id)).scalars().all()
     conf_l, conf_r, pend_l, pend_r, amb_l, amb_r = set(), set(), set(), set(), set(), set()
+    # 1) Explicit allocations are authoritative for CONFIRMED.
+    for a in db.execute(select(MatchAllocation).where(MatchAllocation.run_id == run.id)).scalars().all():
+        (conf_l if a.side == "left" else conf_r).add(a.transaction_id)
+    groups_with_allocations = set(db.execute(
+        select(MatchAllocation.group_id).where(MatchAllocation.run_id == run.id)).scalars().all())
+    # 2) Membership by current status for everything not explicitly allocated.
     for g in groups:
         members = db.execute(select(_Member).where(_Member.group_id == g.id)).scalars().all()
         for m in members:
-            tgt = {"CONFIRMED": (conf_l, conf_r), "SUGGESTED": (pend_l, pend_r),
-                   "AMBIGUOUS": (amb_l, amb_r)}.get(g.status)
-            if tgt:
-                (tgt[0] if m.side == "left" else tgt[1]).add(m.transaction_id)
+            if g.status == "CONFIRMED":
+                if g.id in groups_with_allocations:
+                    # selected -> already in confirmed sets; unselected alternatives
+                    # of an ambiguous-origin group stay ambiguous (unresolved),
+                    # unselected members of suggested-origin groups fall to unmatched.
+                    if g.classification == "AMBIGUOUS":
+                        (amb_l if m.side == "left" else amb_r).add(m.transaction_id)
+                else:
+                    (conf_l if m.side == "left" else conf_r).add(m.transaction_id)  # legacy fallback
+            elif g.status == "SUGGESTED":
+                (pend_l if m.side == "left" else pend_r).add(m.transaction_id)
+            elif g.status == "AMBIGUOUS":
+                (amb_l if m.side == "left" else amb_r).add(m.transaction_id)
+            # REJECTED: members fall through to unmatched (unless allocated elsewhere)
     totals = _control_totals(left, right, conf_l, conf_r, pend_l, pend_r, amb_l, amb_r,
                              load_currency_scales(db))
     totals["candidate_search_truncated"] = run.candidate_search_truncated

@@ -19,6 +19,7 @@ import argparse, logging, os, threading, time, uuid
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import case, func, select, update
+from sqlalchemy.exc import OperationalError
 
 from .audit import append_audit
 from .database import SessionLocal
@@ -34,33 +35,68 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def claim_next_job(db, worker_id: str, lease_seconds: int = LEASE_SECONDS) -> Job | None:
-    now = _now()
-    # Crash recovery: reclaim expired leases back to QUEUED.
-    expired = db.execute(select(Job).where(Job.status == "CLAIMED",
-                                           Job.lease_expires_at.is_not(None),
-                                           Job.lease_expires_at < now)).scalars().all()
-    for j in expired:
-        db.execute(update(Job).where(Job.id == j.id, Job.status == "CLAIMED")
-                   .values(status="QUEUED", claimed_by=None, lease_expires_at=None))
-    db.commit()
+def _db_now(db=None) -> datetime:
+    """Lease timestamps: aware on PostgreSQL (DB-time comparisons), naive UTC
+    on SQLite (SQLAlchemy's evaluator would otherwise compare aware bounds
+    against naive stored values and raise TypeError)."""
+    n = _now()
+    try:
+        if db is not None and db.bind is not None and db.bind.dialect.name == "sqlite":
+            return n.replace(tzinfo=None)
+    except Exception:
+        pass
+    return n
 
-    candidates = db.execute(
-        select(Job).where(Job.status == "QUEUED",
-                          (Job.available_at.is_(None)) | (Job.available_at <= now))
-        .order_by(Job.created_at).limit(50)).scalars().all()
+
+class StaleFencingError(RuntimeError):
+    """Raised when a worker's fencing generation no longer owns the job."""
+
+
+def claim_next_job(db, worker_id: str, lease_seconds: int = LEASE_SECONDS) -> Job | None:
+    # Retry transient DB lock contention (SQLite dev; PG row locks serialize
+    # instead) so concurrent claimers converge instead of erroring.
+    for attempt in range(6):
+        try:
+            return _claim_next_job_once(db, worker_id, lease_seconds=lease_seconds)
+        except OperationalError:
+            db.rollback()
+            time.sleep(0.1 * (attempt + 1))
+    return None
+
+
+def _claim_next_job_once(db, worker_id: str, lease_seconds: int = LEASE_SECONDS) -> Job | None:
+    now = _db_now(db)
+    is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
+    expired_cond = (Job.lease_expires_at < func.now()) if is_pg else (Job.lease_expires_at < now)
+    from sqlalchemy import or_, and_
+
+    def make_claimable():
+        return or_(
+            and_(Job.status == "QUEUED", (Job.available_at.is_(None)) | (Job.available_at <= now)),
+            and_(Job.status == "CLAIMED", Job.lease_expires_at.is_not(None), expired_cond),
+        )
+    candidates = db.execute(select(Job).where(make_claimable()).order_by(Job.created_at).limit(50)).scalars().all()
     for cand in candidates:
-        claimed_count = db.execute(
-            select(func.count()).select_from(Job).where(
-                Job.org_id == cand.org_id, Job.status == "CLAIMED",
-                (Job.lease_expires_at.is_(None)) | (Job.lease_expires_at > now))).scalar()
-        if claimed_count >= PER_ORG_CONCURRENCY:
-            continue
+        if cand.status == "CLAIMED":
+            # reclaiming an expired lease: does not count against the org limit
+            pass
+        else:
+            claimed_count = db.execute(
+                select(func.count()).select_from(Job).where(
+                    Job.org_id == cand.org_id, Job.status == "CLAIMED",
+                    (Job.lease_expires_at.is_(None)) | (Job.lease_expires_at > now))).scalar()
+            if claimed_count >= PER_ORG_CONCURRENCY:
+                continue
+        # Atomic CAS claim: eligibility is re-checked in the UPDATE itself under
+        # row locks — no reliance on the stale candidate pre-read. Every claim
+        # (incl. reclaim) increments the fencing generation.
         res = db.execute(
-            update(Job).where(Job.id == cand.id, Job.status == "QUEUED")
+            update(Job).where(Job.id == cand.id, make_claimable())
             .values(status="CLAIMED", claimed_by=worker_id,
                     lease_expires_at=now + timedelta(seconds=lease_seconds),
-                    attempts=Job.attempts + 1, updated_at=now))
+                    attempts=Job.attempts + 1,
+                    fencing_generation=Job.fencing_generation + 1,
+                    last_heartbeat_at=now, updated_at=now))
         db.commit()
         if res.rowcount == 1:
             db.expire_all()
@@ -68,50 +104,86 @@ def claim_next_job(db, worker_id: str, lease_seconds: int = LEASE_SECONDS) -> Jo
     return None
 
 
-def _heartbeat(job_id: str, worker_id: str, stop: threading.Event, lease_seconds: int):
+def _heartbeat(job_id: str, worker_id: str, generation: int, stop: threading.Event,
+               lease_seconds: int, lost: threading.Event | None = None):
     interval = max(5, lease_seconds // 4)
     while not stop.wait(interval):
         db = SessionLocal()
         try:
-            db.execute(update(Job).where(Job.id == job_id, Job.claimed_by == worker_id)
-                       .values(lease_expires_at=_now() + timedelta(seconds=lease_seconds)))
+            res = db.execute(update(Job).where(Job.id == job_id, Job.claimed_by == worker_id,
+                                               Job.fencing_generation == generation,
+                                               Job.status == "CLAIMED")
+                             .values(lease_expires_at=_db_now(db) + timedelta(seconds=lease_seconds),
+                                     last_heartbeat_at=_db_now(db)))
             db.commit()
+            if res.rowcount != 1 and lost is not None:
+                lost.set()  # fenced out: a stale heartbeat must never revive this generation
+                return
         except Exception:
             db.rollback()
         finally:
             db.close()
 
 
-def _fail_job(db, job: Job, exc: Exception) -> None:
-    job.last_error = str(exc)[:2000]
-    job.claimed_by = None
-    job.lease_expires_at = None
-    job.updated_at = _now()
+def _fail_job(db, job_id: str, generation: int, worker_id: str, exc: Exception) -> bool:
+    """CAS failure write by fencing generation. Returns False (no-op) for stale workers."""
+    job = db.get(Job, job_id)
+    if job is None:
+        return False
+    now = _now()
     if job.attempts >= job.max_attempts:
-        job.status = "DEAD"
+        values = {"status": "DEAD", "last_error": str(exc)[:2000], "claimed_by": None,
+                  "lease_expires_at": None, "updated_at": now}
+    else:
+        backoff = min(300, (2 ** job.attempts) * 15)
+        values = {"status": "QUEUED", "last_error": str(exc)[:2000], "claimed_by": None,
+                  "lease_expires_at": None, "available_at": now + timedelta(seconds=backoff),
+                  "updated_at": now}
+    res = db.execute(update(Job).where(Job.id == job_id, Job.fencing_generation == generation,
+                                       Job.claimed_by == worker_id, Job.status == "CLAIMED")
+                     .values(**values))
+    if res.rowcount != 1:
+        db.rollback()
+        logger.error("stale worker %s fenced out of job %s failure write (gen %s)", worker_id, job_id, generation)
+        return False
+    if values["status"] == "DEAD":
         run = db.get(ReconciliationRun, job.run_id)
         if run and run.status not in ("COMPLETED", "FINALIZED"):
             run.status = "FAILED"
             run.control_totals = {"error": f"worker exhausted retries: {exc}"}
-    else:
-        backoff = min(300, (2 ** job.attempts) * 15)
-        job.status = "QUEUED"
-        job.available_at = _now() + timedelta(seconds=backoff)
     db.commit()
-    logger.error("job %s failed (attempt %s): %s", job.id, job.attempts, exc)
+    logger.error("job %s failed (attempt %s): %s", job_id, job.attempts, exc)
+    return True
+
+
+def _complete_job_cas(db, job: Job) -> None:
+    """Fenced completion write. Raises StaleFencingError (caller rolls back the
+    WHOLE execution transaction, engine writes included) if this worker's
+    generation no longer owns the job."""
+    res = db.execute(update(Job).where(Job.id == job.id,
+                                       Job.fencing_generation == job.fencing_generation,
+                                       Job.claimed_by == job.claimed_by,
+                                       Job.status == "CLAIMED")
+                     .values(status="COMPLETED", completed_at=_now(), updated_at=_now(),
+                             claimed_by=None, lease_expires_at=None))
+    if res.rowcount != 1:
+        db.rollback()
+        raise StaleFencingError(
+            f"worker generation {job.fencing_generation} fenced out of job {job.id}")
 
 
 def process_job(db, job: Job) -> None:
-    """Execute one claimed job inside the caller's session/transaction."""
+    """Execute one claimed job inside the caller's session/transaction.
+
+    All engine writes and the job completion commit atomically; the completion
+    is a fencing CAS — a stale worker rolls back everything it wrote."""
+    generation = int(job.fencing_generation or 0)
+    owner = job.claimed_by
     run = db.get(ReconciliationRun, job.run_id)
     if run is None:
         raise RuntimeError(f"run {job.run_id} not found")
-    if run.status == "COMPLETED":
-        job.status = "COMPLETED"; job.completed_at = _now(); job.updated_at = _now()
-        db.commit()
-        return
-    if run.status == "FINALIZED":
-        job.status = "COMPLETED"; job.completed_at = _now(); job.updated_at = _now()
+    if run.status in ("COMPLETED", "FINALIZED"):
+        _complete_job_cas(db, job)  # idempotent completion, still fenced
         db.commit()
         return
     rule = db.get(ReconciliationRule, run.rule_id)
@@ -121,20 +193,22 @@ def process_job(db, job: Job) -> None:
     right = [t for t in (db.get(NormalizedTransaction, tid) for tid in (run.right_txn_ids or [])) if t]
     totals = run_reconciliation(db, run, left, right, rule.config or {})
     run.status = "COMPLETED"
-    job.status = "COMPLETED"; job.completed_at = _now(); job.updated_at = _now()
-    job.claimed_by = None; job.lease_expires_at = None
     append_audit(db, run.org_id, run.created_by, "worker", "run.completed", "reconciliation_run", run.id,
-                 payload={"control_totals": totals, "job_id": job.id, "attempt": job.attempts})
+                 payload={"control_totals": totals, "job_id": job.id, "attempt": job.attempts,
+                          "fencing_generation": generation})
+    _complete_job_cas(db, job)
     db.commit()
 
 
 def claim_specific_job(db, job_id: str, worker_id: str, lease_seconds: int = LEASE_SECONDS) -> Job | None:
     """Atomically claim one specific queued job (used by the Redis transport path)."""
-    now = _now()
+    now = _db_now(db)
     res = db.execute(update(Job).where(Job.id == job_id, Job.status == "QUEUED")
                      .values(status="CLAIMED", claimed_by=worker_id,
                              lease_expires_at=now + timedelta(seconds=lease_seconds),
-                             attempts=Job.attempts + 1, updated_at=now))
+                             attempts=Job.attempts + 1,
+                             fencing_generation=Job.fencing_generation + 1,
+                             last_heartbeat_at=now, updated_at=now))
     db.commit()
     if res.rowcount != 1:
         return None
@@ -144,16 +218,21 @@ def claim_specific_job(db, job_id: str, worker_id: str, lease_seconds: int = LEA
 
 def _run_claimed(db, job: Job, worker_id: str, lease_seconds: int) -> None:
     stop = threading.Event()
-    hb = threading.Thread(target=_heartbeat, args=(job.id, worker_id, stop, lease_seconds), daemon=True)
+    lost = threading.Event()
+    generation = int(job.fencing_generation or 0)
+    hb = threading.Thread(target=_heartbeat,
+                          args=(job.id, worker_id, generation, stop, lease_seconds, lost), daemon=True)
     hb.start()
     try:
         process_job(db, job)
+    except StaleFencingError as e:
+        # Already rolled back by _complete_job_cas. Never write failure state:
+        # the newer owner's result stands.
+        logger.error("stale worker discarded: %s", e)
     except Exception as e:
         db.rollback()
         db.expire_all()
-        fresh = db.get(Job, job.id)
-        if fresh:
-            _fail_job(db, fresh, e)
+        _fail_job(db, job.id, generation, worker_id, e)
     finally:
         stop.set()
 

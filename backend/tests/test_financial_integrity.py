@@ -1,6 +1,6 @@
 """Final hardening: amount integrity (§2), classification/control totals (§3),
 currency metadata authority (§4), durable jobs (§7), audit concurrency (§9)."""
-import uuid
+import time, uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -146,20 +146,59 @@ def test_suggested_not_confirmed_and_reject_recomputes(client, owner):
 
 
 def test_ambiguous_manual_resolution_updates_totals(client, owner):
+    """REGRESSION (final audit A1): USD 10 must NOT confirm against USD 20 of
+    alternatives. Confirmation requires an explicit, server-validated allocation:
+    exactly one USD 10 settlement selected; the other remains ambiguous."""
     run = _mk_run(client, owner, "DUP3,10.00,USD,payment,2026-01-05,,\n",
                   "DUP3,10.00,USD,settlement,2026-01-05,,\nDUP3,10.00,USD,settlement,2026-01-05,,\n", "A3")
     ms = client.get(f"/api/v1/runs/{run['id']}/matches?size=500", headers=owner["headers"]).json()["items"]
     amb = [m for m in ms if m["status"] == "AMBIGUOUS"][0]
+    left_id = [x["transaction_id"] for x in amb["members"] if x["side"] == "left"][0]
+    right_ids = [x["transaction_id"] for x in amb["members"] if x["side"] == "right"]
+    assert len(right_ids) == 2
     reviewer = make_user(client, owner, f"fi-amb-{uuid.uuid4().hex[:6]}@test.local", "reviewer")
-    r = client.post(f"/api/v1/matches/{amb['id']}/confirm", json={"reason": "both settlements reviewed"}, headers=reviewer["headers"])
+    H = reviewer["headers"]
+    # 1) no explicit selection -> rejected
+    assert client.post(f"/api/v1/matches/{amb['id']}/confirm", json={"reason": "both"}, headers=H).status_code == 422
+    # 2) selecting BOTH alternatives (10 vs 20 unbalanced) -> rejected, even with fabricated totals
+    r = client.post(f"/api/v1/matches/{amb['id']}/confirm",
+                    json={"selected_left_ids": [left_id], "selected_right_ids": right_ids,
+                          "left_total": "20.00", "right_total": "20.00"}, headers=H)
+    assert r.status_code == 422, r.text
+    # 3) selection not contained in candidate set -> rejected
+    assert client.post(f"/api/v1/matches/{amb['id']}/confirm",
+                       json={"selected_left_ids": [left_id], "selected_right_ids": ["foreign-id"]},
+                       headers=H).status_code == 422
+    # group still unresolved after failed attempts
+    ct0 = client.get(f"/api/v1/runs/{run['id']}", headers=owner["headers"]).json()["control_totals"]
+    assert ct0["confirmed_left_count"] == 0 and ct0["ambiguous_right_count"] == 2
+    # 4) valid explicit selection: exactly one alternative (fabricated totals ignored)
+    r = client.post(f"/api/v1/matches/{amb['id']}/confirm",
+                    json={"selected_left_ids": [left_id], "selected_right_ids": [right_ids[0]],
+                          "reason": "settlement A verified against provider file",
+                          "left_total": "999.00"}, headers=H)
     assert r.status_code == 200, r.text
-    # second conflicting decision rejected
-    assert client.post(f"/api/v1/matches/{amb['id']}/reject", json={}, headers=reviewer["headers"]).status_code == 409
-    assert client.post(f"/api/v1/matches/{amb['id']}/confirm", json={}, headers=reviewer["headers"]).status_code == 409
+    assert r.json()["selected_right_count"] == 1 and r.json()["right_total"] == "10.00"
+    # persisted allocations: exactly the selected pair, nothing else
+    import sys, os
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+    from app.database import SessionLocal
+    from app.models import MatchAllocation
+    from sqlalchemy import select
+    db = SessionLocal()
+    allocs = db.execute(select(MatchAllocation).where(MatchAllocation.run_id == run["id"])).scalars().all()
+    db.close()
+    assert {a.transaction_id for a in allocs} == {left_id, right_ids[0]}
+    # 5) totals: confirmed 1/1, unselected alternative remains AMBIGUOUS (not consumed, not confirmed)
     ct = client.get(f"/api/v1/runs/{run['id']}", headers=owner["headers"]).json()["control_totals"]
     _assert_invariant(ct)
-    assert ct["confirmed_left_count"] == 1 and ct["confirmed_right_count"] == 2
-    assert ct["ambiguous_left_count"] == 0
+    assert ct["confirmed_left_count"] == 1 and ct["confirmed_right_count"] == 1
+    assert ct["ambiguous_right_count"] == 1 and ct["ambiguous_left_count"] == 0
+    # 6) second conflicting decision rejected
+    assert client.post(f"/api/v1/matches/{amb['id']}/reject", json={}, headers=H).status_code == 409
+    assert client.post(f"/api/v1/matches/{amb['id']}/confirm",
+                       json={"selected_left_ids": [left_id], "selected_right_ids": [right_ids[1]]},
+                       headers=H).status_code == 409
 
 
 def test_reproducible_rerun(client, owner):
@@ -221,7 +260,7 @@ def test_worker_lease_reclaim_and_org_limit(client, owner):
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
     from app.database import SessionLocal
     from app.models import Job
-    from app.worker import claim_next_job, process_next
+    from app.worker import _db_now, claim_next_job, process_next
     from sqlalchemy import select
     # expired CLAIMED lease is reclaimable (crash recovery)
     run_id = _async_run(client, owner, "W2,15.00,USD,payment,2026-01-05,,\n", "W2,15.00,USD,settlement,2026-01-05,,\n", "J2")
@@ -229,11 +268,14 @@ def test_worker_lease_reclaim_and_org_limit(client, owner):
     try:
         job = db.execute(select(Job).where(Job.run_id == run_id)).scalars().first()
         job.status = "CLAIMED"; job.claimed_by = "dead-worker"
-        job.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=10)
+        job.lease_expires_at = _db_now(db) - timedelta(seconds=10)
         db.commit()
         claimed = claim_next_job(db, "rescuer-1")
         assert claimed is not None and claimed.id == job.id and claimed.claimed_by == "rescuer-1"
         db.commit()
+        # complete the reclaimed job so no CLAIMED slot leaks into later tests
+        from app.worker import process_job
+        process_job(db, claimed)
     finally:
         db.close()
     # drain remaining queued jobs from this test module so later tests stay deterministic-ish
@@ -256,12 +298,17 @@ def test_audit_concurrent_appends_and_deletion_detection():
 
     def work(n):
         for i in range(3):
-            s = SessionLocal()
-            try:
-                append_audit(s, org_id, None, f"worker-{n}", "test.append", "test", str(n))
-                s.commit()
-            finally:
-                s.close()
+            for attempt in range(10):
+                s = SessionLocal()
+                try:
+                    append_audit(s, org_id, None, f"worker-{n}", "test.append", "test", str(n))
+                    s.commit()
+                    break
+                except Exception:
+                    s.rollback()
+                    time.sleep(0.1 * (attempt + 1))
+                finally:
+                    s.close()
     threads = [threading.Thread(target=work, args=(n,)) for n in range(4)]
     for t in threads: t.start()
     for t in threads: t.join()

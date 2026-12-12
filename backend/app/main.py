@@ -12,14 +12,14 @@ from sqlalchemy.orm import Session
 
 from .audit import append_audit, correlation_id_var, verify_chain
 from .database import Base, SessionLocal, engine, get_db
-from .engine import recompute_run_totals, run_reconciliation
+from .engine import ENGINE_VERSION, _types_compatible, recompute_run_totals, run_reconciliation
 from .financial import (CURRENCY_MINOR_UNITS, FinancialError, currency_metadata_version,
                         quantize_money, validate_amount_for_currency)
 from .importer import (ImportFailure, commit_batch, extract_rows, sniff_and_validate_file,
                        store_original, validate_and_normalize_preview)
 from .models import (Adjustment, ApiKey, Approval, AuditEvent, Comment, Currency,
                      DataSource, ExceptionCase, ExportRecord, FinancialAccount,
-                     ImportBatch, ImportProfile, Job, MatchCandidate, MatchDecision,
+                     ImportBatch, ImportProfile, Job, MatchAllocation, MatchCandidate, MatchDecision,
                      MatchGroup, MatchGroupMember, NormalizedTransaction,
                      Organization, PasswordResetToken, RateLimitEvent,
                      ReconciliationRule, ReconciliationRun, SourceRecord, User)
@@ -1030,10 +1030,23 @@ def create_run(body: RunIn, db: Session = Depends(get_db), user: User = Depends(
     right = db.execute(select(NormalizedTransaction).where(
         NormalizedTransaction.org_id == user.org_id,
         NormalizedTransaction.import_batch_id.in_(body.right_batch_ids))).scalars().all()
+    batches = {b.id: b for b in db.execute(select(ImportBatch).where(
+        ImportBatch.id.in_(body.left_batch_ids + body.right_batch_ids))).scalars().all()}
+    profiles = {p.id: p for p in db.execute(select(ImportProfile).where(
+        ImportProfile.id.in_([b.profile_id for b in batches.values()]))).scalars().all()} if batches else {}
+    snapshot = {
+        "engine_version": ENGINE_VERSION,
+        "rule_id": rule.id, "rule_name": rule.name, "rule_version": rule.version, "rule_config": rule.config,
+        "currency_metadata_version": currency_metadata_version(db),
+        "batches": [{"batch_id": b.id, "checksum": b.checksum, "profile_id": b.profile_id,
+                     "profile_version": profiles[b.profile_id].version if b.profile_id in profiles else None}
+                    for b in batches.values()],
+        "left_txn_count": len(left), "right_txn_count": len(right),
+    }
     run = ReconciliationRun(org_id=user.org_id, rule_id=rule.id, created_by=user.id,
                             left_batch_ids=body.left_batch_ids, right_batch_ids=body.right_batch_ids,
                             left_txn_ids=[t.id for t in left], right_txn_ids=[t.id for t in right],
-                            status="RUNNING",
+                            status="RUNNING", engine_version=ENGINE_VERSION, snapshot=snapshot,
                             currency_metadata_version=currency_metadata_version(db))
     db.add(run); db.flush()
     if body.async_mode:
@@ -1113,12 +1126,20 @@ def run_matches(run_id: str, db: Session = Depends(get_db), user: User = Depends
     out = []
     for g in rows:
         members = db.execute(select(MatchGroupMember).where(MatchGroupMember.group_id == g.id)).scalars().all()
+        enriched = []
+        for m in members:
+            t = db.get(NormalizedTransaction, m.transaction_id)
+            enriched.append({"transaction_id": m.transaction_id, "side": m.side,
+                             "external_reference": t.external_reference if t else None,
+                             "amount": money_str(t.signed_amount, t.currency) if t else None,
+                             "currency": t.currency if t else None,
+                             "transaction_type": t.transaction_type if t else None,
+                             "fee_amount": money_str(t.fee_amount, t.currency) if t else None})
         out.append({"id": g.id, "classification": g.classification, "status": g.status,
                     "currency": g.currency, "left_total": money_str(g.left_total, g.currency),
                     "right_total": money_str(g.right_total, g.currency), "fee_total": money_str(g.fee_total, g.currency),
-                    "evidence": g.evidence,
-                    "members": [{"transaction_id": m.transaction_id, "side": m.side} for m in members]})
-    return {"items": out, "total": total, "page": page, "size": size}
+                    "evidence": g.evidence, "members": enriched})
+    return {"items": out, "page": page, "size": size, "total": total}
 
 
 @app.get("/api/v1/runs/{run_id}/candidates")
@@ -1132,6 +1153,17 @@ def run_candidates(run_id: str, db: Session = Depends(get_db), user: User = Depe
 
 @app.post("/api/v1/matches/{group_id}/confirm")
 def confirm_match(group_id: str, body: dict, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Confirm an explicit, server-validated allocation — never a bare status flip.
+
+    Body: {reason?, selected_left_ids?, selected_right_ids?}
+    - AMBIGUOUS groups REQUIRE explicit selections (one validated allocation set).
+    - SUGGESTED groups may omit selection (= proposed allocation) but any supplied
+      selection is fully re-validated. Client totals/status are never trusted.
+    Supported cardinalities: 1:1, 1:N, N:1 (N:M rejected). Exact balance required:
+    sum(left) == sum(right), or gross == net + explicit fees of selected records.
+    """
+    from decimal import localcontext as _lc
+    from .financial import FINANCIAL_CONTEXT as _FC
     require_role(user, DECIDE_ROLES)
     g = scoped(db, MatchGroup, user.org_id, group_id)
     run = db.get(ReconciliationRun, g.run_id)
@@ -1142,6 +1174,56 @@ def confirm_match(group_id: str, body: dict, db: Session = Depends(get_db), user
     org = db.get(Organization, user.org_id)
     if org and org.require_separation_of_duties and run and run.created_by == user.id and user.role not in ADMIN_ROLES:
         raise HTTPException(403, "maker-checker: run creator cannot confirm matches when separation of duties is on")
+    members = db.execute(select(MatchGroupMember).where(MatchGroupMember.group_id == g.id)).scalars().all()
+    member_ids = {"left": {m.transaction_id for m in members if m.side == "left"},
+                  "right": {m.transaction_id for m in members if m.side == "right"}}
+    is_ambiguous = g.status == "AMBIGUOUS" or g.classification == "AMBIGUOUS"
+    sel_l_raw, sel_r_raw = body.get("selected_left_ids"), body.get("selected_right_ids")
+    if is_ambiguous and (sel_l_raw is None or sel_r_raw is None):
+        raise HTTPException(422, "ambiguous groups require explicit selected_left_ids and selected_right_ids")
+    def _sel(raw, side):
+        if raw is None:
+            return sorted(member_ids[side])
+        if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+            raise HTTPException(422, f"selected_{side}_ids must be a list of transaction ids")
+        if len(set(raw)) != len(raw):
+            raise HTTPException(422, "duplicate ids in selection")
+        if not set(raw) <= member_ids[side]:
+            raise HTTPException(422, f"selected {side} ids are not members of this candidate group")
+        return list(raw)
+    sel_l, sel_r = _sel(sel_l_raw, "left"), _sel(sel_r_raw, "right")
+    if not sel_l or not sel_r:
+        raise HTTPException(422, "selection must include at least one transaction on each side")
+    if len(sel_l) > 1 and len(sel_r) > 1:
+        raise HTTPException(422, "N:M allocations are not supported (use 1:1, 1:N, or N:1)")
+    def _load(ids):
+        txns = []
+        for tid in ids:
+            t = db.get(NormalizedTransaction, tid)
+            if t is None or t.org_id != user.org_id:
+                raise HTTPException(422, f"transaction {tid} not found in your organization")
+            txns.append(t)
+        return txns
+    left_txns, right_txns = _load(sel_l), _load(sel_r)
+    currencies = {t.currency for t in left_txns + right_txns}
+    if currencies != {g.currency}:
+        raise HTTPException(422, f"selected currency {sorted(currencies)} does not match group currency {g.currency}")
+    for lt in left_txns:
+        for rt in right_txns:
+            if not _types_compatible(lt.transaction_type, rt.transaction_type):
+                raise HTTPException(422, f"incompatible types {lt.transaction_type} vs {rt.transaction_type}")
+    with _lc(_FC):
+        left_sum = sum((t.signed_amount for t in left_txns), Decimal(0))
+        right_sum = sum((t.signed_amount for t in right_txns), Decimal(0))
+        fees = sum(((t.fee_amount or Decimal(0)) for t in left_txns + right_txns), Decimal(0))
+    balanced = left_sum == right_sum or (fees > 0 and abs(left_sum) == abs(right_sum) + fees)
+    if not balanced:
+        raise HTTPException(422, f"unbalanced selection: left={left_sum} right={right_sum} fees={fees} ({g.currency})")
+    existing = db.execute(select(MatchAllocation).where(
+        MatchAllocation.run_id == g.run_id,
+        MatchAllocation.transaction_id.in_(sel_l + sel_r))).scalars().first()
+    if existing:
+        raise HTTPException(409, "a selected transaction is already allocated to a confirmed group in this run")
     prev = g.status
     # Atomic compare-and-swap: concurrent confirm/reject cannot both win.
     res = db.execute(sa_update(MatchGroup).where(
@@ -1150,17 +1232,30 @@ def confirm_match(group_id: str, body: dict, db: Session = Depends(get_db), user
     if res.rowcount != 1:
         db.rollback()
         raise HTTPException(409, "group was already decided by another request")
+    for t, side in [(t, "left") for t in left_txns] + [(t, "right") for t in right_txns]:
+        db.add(MatchAllocation(org_id=user.org_id, run_id=g.run_id, group_id=g.id,
+                               transaction_id=t.id, side=side,
+                               amount=t.signed_amount, currency=t.currency))
     db.add(MatchDecision(org_id=user.org_id, group_id=g.id, actor_id=user.id, action="confirm",
                          reason=str(body.get("reason", "")), previous_status=prev, new_status="CONFIRMED"))
     db.add(Approval(org_id=user.org_id, entity_type="match_group", entity_id=g.id, actor_id=user.id,
                     action="approve", reason=str(body.get("reason", ""))))
     append_audit(db, user.org_id, user.id, user.email, "match.confirmed", "match_group", g.id,
-                 reason=str(body.get("reason", "")))
+                 reason=str(body.get("reason", "")),
+                 payload={"selected_left_ids": sel_l, "selected_right_ids": sel_r,
+                          "left_total": str(left_sum), "right_total": str(right_sum),
+                          "fees": str(fees), "currency": g.currency})
     if run:
         recompute_run_totals(db, run)
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise HTTPException(409, "allocation conflict: a selected transaction was confirmed elsewhere concurrently")
     db.refresh(g)
-    return {"id": g.id, "status": g.status}
+    return {"id": g.id, "status": g.status, "selected_left_count": len(sel_l),
+            "selected_right_count": len(sel_r), "left_total": money_str(left_sum, g.currency),
+            "right_total": money_str(right_sum, g.currency)}
 
 
 @app.post("/api/v1/matches/{group_id}/reject")

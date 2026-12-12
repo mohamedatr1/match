@@ -205,6 +205,8 @@ class ReconciliationRun(Base):
     control_totals: Mapped[dict] = mapped_column(JSON, default=dict)
     candidate_search_truncated: Mapped[bool] = mapped_column(Boolean, default=False)
     currency_metadata_version: Mapped[int] = mapped_column(Integer, default=1)
+    engine_version: Mapped[str] = mapped_column(String(32), default="1", server_default="1", nullable=False)
+    snapshot: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     finalized_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
@@ -238,6 +240,23 @@ class MatchGroupMember(Base):
     group_id: Mapped[str] = mapped_column(ForeignKey("match_groups.id"), nullable=False, index=True)
     transaction_id: Mapped[str] = mapped_column(ForeignKey("normalized_transactions.id"), nullable=False)
     side: Mapped[str] = mapped_column(String(8), nullable=False)
+
+
+class MatchAllocation(Base):
+    """A CONFIRMED allocation of one transaction to exactly one group in a run.
+    Distinct from MatchGroupMember (candidate membership, incl. alternatives).
+    DB UNIQUE(run_id, transaction_id) makes double allocation impossible."""
+    __tablename__ = "match_allocations"
+    __table_args__ = (UniqueConstraint("run_id", "transaction_id", name="uq_allocation_run_txn"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), nullable=False, index=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("reconciliation_runs.id"), nullable=False, index=True)
+    group_id: Mapped[str] = mapped_column(ForeignKey("match_groups.id"), nullable=False, index=True)
+    transaction_id: Mapped[str] = mapped_column(ForeignKey("normalized_transactions.id"), nullable=False, index=True)
+    side: Mapped[str] = mapped_column(String(8), nullable=False)
+    amount: Mapped[Decimal] = mapped_column(MONEY, nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
 class MatchCandidate(Base):
@@ -360,6 +379,8 @@ class Job(Base):
     run_id: Mapped[str] = mapped_column(ForeignKey("reconciliation_runs.id"), nullable=False, index=True)
     job_type: Mapped[str] = mapped_column(String(40), default="reconciliation_run", nullable=False)
     status: Mapped[str] = mapped_column(String(16), default="QUEUED", nullable=False, index=True)
+    fencing_generation: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
     claimed_by: Mapped[str | None] = mapped_column(String(120))
