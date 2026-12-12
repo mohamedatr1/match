@@ -71,7 +71,7 @@ export default function App() {
   useEffect(() => {
     api.get("/api/v1/auth/me")
       .then((u: any) => { setMe(u); setAuthed(true); })
-      .catch(() => setAuthed(false));
+      .catch(() => { clearToken(); setAuthed(false); });
   }, []);
   useEffect(() => {
     if (!authed) return;
@@ -528,7 +528,7 @@ function Runs({ fail, ok }: any) {
           <td className="num">{r.control_totals?.unmatched_left_count ?? "—"} / {r.control_totals?.unmatched_right_count ?? "—"}</td>
           <td className="evidence">{fmtEv(r.control_totals?.residual_by_currency)}</td>
           <td><div className="row"><button className="small" onClick={() => open(r)}>Inspect</button>
-            <a className="small" href={`/api/v1/runs/${r.id}/export.csv`} onClick={async (e) => { e.preventDefault(); const t = getToken(); const res = await fetch(`/api/v1/runs/${r.id}/export.csv`, { credentials: "include", headers: t ? { Authorization: `Bearer ${t}` } : {} }); if (!res.ok) { fail(new Error("Export failed")); return; } const blob = await res.blob(); const url = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = url; a.download = `run-${r.id}.csv`; a.click(); URL.revokeObjectURL(url); ok("Export downloaded (formula-injection escaped)."); }}>Export CSV</a>
+            <a className="small" href={`/api/v1/runs/${r.id}/export.csv`} onClick={async (e) => { e.preventDefault(); const res = await fetch(`/api/v1/runs/${r.id}/export.csv`, { credentials: "include" }); if (!res.ok) { fail(new Error("Export failed")); return; } const blob = await res.blob(); const url = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = url; a.download = `run-${r.id}.csv`; a.click(); URL.revokeObjectURL(url); ok("Export downloaded (formula-injection escaped)."); }}>Export CSV</a>
             {r.status === "COMPLETED" && <button className="small" onClick={() => acted(() => api.post(`/api/v1/runs/${r.id}/finalize`, { acknowledge_open_high_exceptions: true, acknowledge_unconfirmed_suggestions: true }), "Run finalized (with explicit acknowledgements recorded in audit).")}>Finalize</button>}</div></td></tr>)}
         </tbody></table>
       {runs.length === 0 && <p className="muted">No runs yet.</p>}

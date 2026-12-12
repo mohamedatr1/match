@@ -53,6 +53,7 @@ def test_change_password_revokes_old_token(client, owner):
                     json={"current_password": "first-pass-123", "new_password": "second-pass-456"},
                     headers=old_headers)
     assert r.status_code == 200, r.text
+    client.cookies.clear()  # isolate bearer-only revocation (fresh cookie would legitimately authenticate same user)
     assert client.get("/api/v1/auth/me", headers=old_headers).status_code == 401  # revoked
     new_headers = {"Authorization": f"Bearer {r.json()['access_token']}"}
     assert client.get("/api/v1/auth/me", headers=new_headers).status_code == 200
@@ -107,6 +108,25 @@ def test_overview_currency_totals_quantized(client, owner):
     usd = ov["totals_by_currency"].get("USD", "")
     assert usd.endswith(".50") or usd.endswith(".00"), ov
     assert not re.search(r"\.\d{3,}0{3,}$", usd), usd
+
+
+def test_stale_bearer_falls_through_to_same_user_cookie(client):
+    """Regression: legacy localStorage bearer (old token_version) must not shadow
+    a valid same-user cookie session ('token revoked' refresh loop)."""
+    import os as _os, sys as _sys
+    _sys.path.insert(0, _os.path.join(_os.path.dirname(__file__), ".."))
+    from app.security import create_token
+    email = f"stale-{uuid.uuid4().hex[:8]}@test.local"
+    r = client.post("/api/v1/auth/register", json={"org_name": "Stale Co", "email": email, "password": "stale-pass-123"})
+    assert r.status_code == 201, r.text
+    uid, org = r.json()["user_id"], r.json()["org_id"]
+    stale = create_token(uid, org, "owner", token_version=999)  # revoked/future version
+    other_stale = create_token(uid, org, "owner", token_version=999)
+    # fresh cookie from register/login is in the session client cookies now;
+    # same-user stale bearer + valid cookie -> cookie wins
+    assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {stale}"}).status_code == 200
+    # different-user stale bearer + this cookie -> still rejected
+    assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {create_token('no-such-user', org, 'owner', 999)}"}).status_code == 401
 
 
 def test_async_run_completes(client, owner):

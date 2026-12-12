@@ -16,8 +16,10 @@ function csrfFromCookie(): string | null {
 
 async function req(path: string, init: RequestInit = {}): Promise<any> {
   const headers = new Headers(init.headers || {});
-  const token = getToken(); // legacy/API bearer (optional); browser uses HttpOnly cookie
-  if (token) headers.set("Authorization", `Bearer ${token}`);
+  // Browser auth is the HttpOnly cookie only. Never send a legacy localStorage
+  // bearer: a stale pre-cookie token would shadow the valid cookie session
+  // (the "token revoked" refresh loop). Programmatic clients use Bearer directly.
+  localStorage.removeItem(TOKEN_KEY);
   const method = (init.method || "GET").toUpperCase();
   if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
     const csrf = csrfFromCookie();

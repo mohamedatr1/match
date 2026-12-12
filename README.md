@@ -50,6 +50,7 @@ npm run build --prefix frontend                            # type-check + produc
 node frontend\browser_smoke.mjs                            # Playwright browser smoke (installed Chromium-family)
 .\.venv\Scripts\python scripts\e2e_live.py                 # 25 live HTTP checks against the RUNNING server (:8011)
 .\.venv\Scripts\python scripts\perf.py 5000                # measured engine probe (see TESTING.md)
+.\.venv\Scripts\python scripts\generate_all_project.py      # writes all_project_match.md (docs+codebase, no caches/temp)
 ```
 
 ## Layout

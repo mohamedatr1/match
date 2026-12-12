@@ -62,10 +62,12 @@ try {
   await page.getByRole("button", { name: /Overview/ }).click();
   await page.getByText("Needs attention").waitFor({ timeout: 10000 });
   check("back to overview", true);
-  // sign out + sign in again (cookie rotation)
-  await page.getByRole("button", { name: /Sign out/ }).click();
+  // Clear cookies WITHOUT calling /auth/logout: logout revokes all sessions for
+  // the demo account (by design), which would kick out a human signed in elsewhere.
+  await page.context().clearCookies();
+  await page.reload({ waitUntil: "networkidle" });
   await page.getByLabel("Email").waitFor({ timeout: 10000 });
-  check("logout returns to login", true);
+  check("cleared session returns to login", true);
   const realErrors = consoleErrors.filter((e) => !e.includes("favicon"));
   check("no console errors", realErrors.length === 0, realErrors.slice(0, 3).join(" | "));
 } catch (e) {

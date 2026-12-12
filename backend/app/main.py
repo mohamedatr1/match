@@ -125,17 +125,25 @@ def get_current_user(request: Request, db: Session = Depends(get_db)):
             raise HTTPException(401, "inactive user")
         return user
     auth = request.headers.get("Authorization", "")
+    bearer_sub = None
     if auth.startswith("Bearer "):
         payload = verify_token(auth[7:])
-        if not payload:
-            raise HTTPException(401, "invalid or expired token")
-        return _user_from_payload(payload, db)
+        if payload:
+            try:
+                return _user_from_payload(payload, db)
+            except HTTPException:
+                # Stale/revoked bearer (e.g. legacy localStorage token from before
+                # cookie auth): fall through to a same-user cookie session below.
+                bearer_sub = payload.get("sub")
+        # invalid/expired bearer: fall through to cookie if present, else 401 below
     # Browser cookie session (HttpOnly) + double-submit CSRF on mutations.
     cookie_token = request.cookies.get("match_session")
     if cookie_token:
         payload = verify_token(cookie_token)
         if not payload:
             raise HTTPException(401, "invalid or expired session")
+        if bearer_sub and bearer_sub != payload.get("sub"):
+            raise HTTPException(401, "token revoked (credentials changed); sign in again")
         user = _user_from_payload(payload, db)
         if request.method not in ("GET", "HEAD", "OPTIONS") and request.url.path not in CSRF_EXEMPT_PATHS:
             provided = request.headers.get("X-CSRF-Token", "")
