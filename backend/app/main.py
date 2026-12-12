@@ -2,7 +2,7 @@ from __future__ import annotations
 import hashlib, hmac, io, json, logging, os, re, secrets, time, uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
-from fastapi import (BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request,
+from fastapi import (Depends, FastAPI, File, Form, HTTPException, Query, Request,
                      Response, UploadFile, status)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, RedirectResponse
