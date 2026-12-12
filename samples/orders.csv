@@ -1,0 +1,7 @@
+reference,amount,currency,type,date,fee,related_ref
+ORD-1001,250.00,USD,payment,2026-02-01,,
+ORD-1002,80.00,USD,payment,2026-02-01,,
+ORD-1003,45.00,USD,payment,2026-02-02,,
+ORD-1004,120.00,USD,payment,2026-02-02,,
+ORD-1005,60.00,USD,payment,2026-02-03,,
+REF-1005,-60.00,USD,refund,2026-02-10,,ORD-1005

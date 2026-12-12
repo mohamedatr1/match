@@ -1,0 +1,60 @@
+import hashlib, json, uuid
+from datetime import timezone
+from sqlalchemy import func, select
+from .models import AuditEvent
+
+
+def _canon_ts(dt) -> str:
+    """Canonical timestamp text independent of DB driver tz handling (SQLite
+    returns naive datetimes, Postgres aware): normalize naive to UTC."""
+    if dt is None:
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def _hash(prev, org, seq, actor_label, action, entity_type, entity_id, reason, payload, created_iso):
+    material = "|".join([prev, org, str(seq), actor_label, action, entity_type, entity_id,
+                          reason, json.dumps(payload, sort_keys=True, default=str), created_iso])
+    return hashlib.sha256(material.encode()).hexdigest()
+
+
+def append_audit(db, org_id, actor_id, actor_label, action, entity_type="", entity_id="",
+                 reason="", payload=None, correlation_id=None):
+    payload = payload or {}
+    # seq = max+1 within org (Postgres prod: use advisory lock/sequence; app-level here)
+    last_seq = db.execute(select(func.max(AuditEvent.seq)).where(AuditEvent.org_id == org_id)).scalar() or 0
+    prev = db.execute(
+        select(AuditEvent.event_hash).where(AuditEvent.org_id == org_id).order_by(AuditEvent.seq.desc())
+    ).scalars().first() or "0" * 64
+    ev = AuditEvent(org_id=org_id, seq=int(last_seq) + 1, actor_id=actor_id,
+                    actor_label=actor_label or "system", action=action,
+                    entity_type=entity_type, entity_id=str(entity_id), reason=reason,
+                    correlation_id=correlation_id or str(uuid.uuid4()),
+                    prev_hash=prev, event_hash="", payload=payload)
+    # created_at default assigned at flush; compute hash after flush using stored ts
+    db.add(ev)
+    db.flush()
+    ts = _canon_ts(ev.created_at)
+    ev.event_hash = _hash(prev, org_id, ev.seq, ev.actor_label, action, entity_type,
+                          str(entity_id), reason, payload, ts)
+    return ev
+
+
+def verify_chain(db, org_id) -> dict:
+    events = db.execute(select(AuditEvent).where(AuditEvent.org_id == org_id)
+                        .order_by(AuditEvent.seq)).scalars().all()
+    prev = "0" * 64
+    for i, ev in enumerate(events, start=1):
+        if ev.seq != i:
+            return {"ok": False, "reason": f"sequence gap at {i}", "checked": i - 1}
+        if ev.prev_hash != prev:
+            return {"ok": False, "reason": f"prev_hash mismatch at seq {ev.seq}", "checked": i - 1}
+        ts = _canon_ts(ev.created_at)
+        expect = _hash(ev.prev_hash, org_id, ev.seq, ev.actor_label, ev.action,
+                       ev.entity_type, ev.entity_id, ev.reason, ev.payload or {}, ts)
+        if expect != ev.event_hash:
+            return {"ok": False, "reason": f"hash mismatch at seq {ev.seq}", "checked": i - 1}
+        prev = ev.event_hash
+    return {"ok": True, "reason": "chain intact", "checked": len(events)}

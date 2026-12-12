@@ -1,0 +1,3 @@
+reference,amount,currency,type,date,fee,related_ref
+EU-2001,"1.234,56",EUR,payment,2026-02-01,,
+EU-2002,"99,00",EUR,payment,2026-02-01,,

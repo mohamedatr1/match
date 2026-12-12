@@ -1,0 +1,6 @@
+reference,amount,currency,type,date,fee,related_ref
+ORD-1001,250.00,USD,settlement,2026-02-03,7.50,
+PS-1002,80.00,USD,settlement,2026-02-03,2.40,
+ORD-1004,114.00,USD,settlement,2026-02-04,6.00,
+PS-1005A,30.00,USD,settlement,2026-02-05,,ORD-1005
+PS-1005B,30.00,USD,settlement,2026-02-05,,ORD-1005

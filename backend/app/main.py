@@ -1,0 +1,943 @@
+from __future__ import annotations
+import hashlib, io, os, re
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from fastapi import (Depends, FastAPI, File, Form, HTTPException, Query, Request,
+                     UploadFile, status)
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from .audit import append_audit, verify_chain
+from .database import Base, SessionLocal, engine, get_db
+from .engine import run_reconciliation
+from .financial import CURRENCY_MINOR_UNITS, FinancialError, quantize_money
+from .importer import (ImportFailure, commit_batch, extract_rows, sniff_and_validate_file,
+                       store_original, validate_and_normalize_preview)
+from .models import (Adjustment, ApiKey, Approval, AuditEvent, Comment, Currency,
+                     DataSource, ExceptionCase, ExportRecord, FinancialAccount,
+                     ImportBatch, ImportProfile, MatchCandidate, MatchDecision,
+                     MatchGroup, MatchGroupMember, NormalizedTransaction,
+                     Organization, ReconciliationRule, ReconciliationRun,
+                     SourceRecord, User)
+from .security import create_token, hash_api_key, hash_password, new_api_key, verify_password, verify_token
+
+ROLES = {"owner", "admin", "import_operator", "reconciliation_operator", "reviewer", "approver", "auditor", "read_only"}
+ADMIN_ROLES = {"owner", "admin"}
+WRITE_ROLES = ADMIN_ROLES | {"import_operator", "reconciliation_operator", "reviewer", "approver"}
+DECIDE_ROLES = ADMIN_ROLES | {"reviewer", "approver"}
+
+app = FastAPI(title="Match API", version="1.0.0",
+              description="Financial reconciliation and data-integrity platform. Exact Decimal arithmetic; deterministic matching; maker-checker approvals; hash-chained audit.")
+app.add_middleware(CORSMiddleware, allow_origins=os.environ.get("CORS_ORIGINS", "http://localhost:5173").split(","),
+                   allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+
+
+@app.on_event("startup")
+def startup():
+    Base.metadata.create_all(bind=engine)
+    db = SessionLocal()
+    try:
+        if not db.execute(select(Currency)).scalars().first():
+            for code, minor in CURRENCY_MINOR_UNITS.items():
+                db.add(Currency(code=code, minor_units=minor, metadata_version=1))
+            db.commit()
+    finally:
+        db.close()
+
+
+# ---------- helpers ----------
+def money_str(v, currency=None):
+    if v is None:
+        return None
+    d = Decimal(v)
+    if currency:
+        try:
+            d = quantize_money(d, currency)
+        except Exception:
+            pass
+    return format(d, "f")
+
+
+def txn_dict(t: NormalizedTransaction):
+    return {"id": t.id, "external_reference": t.external_reference,
+            "transaction_type": t.transaction_type, "direction": t.direction,
+            "signed_amount": money_str(t.signed_amount, t.currency), "currency": t.currency,
+            "original_amount_text": t.original_amount_text,
+            "transaction_at": t.transaction_at.isoformat() if t.transaction_at else None,
+            "fee_amount": money_str(t.fee_amount, t.currency), "net_settlement_amount": money_str(t.net_settlement_amount, t.currency),
+            "related_reference": t.related_reference, "account_id": t.account_id,
+            "import_batch_id": t.import_batch_id, "source_record_id": t.source_record_id,
+            "duplicate_candidate": t.duplicate_candidate}
+
+
+def get_current_user(request: Request, db: Session = Depends(get_db)):
+    api_key = request.headers.get("X-API-Key")
+    if api_key:
+        rec = db.execute(select(ApiKey).where(ApiKey.key_hash == hash_api_key(api_key),
+                                              ApiKey.revoked_at.is_(None))).scalar_one_or_none()
+        if not rec:
+            raise HTTPException(401, "invalid api key")
+        user = db.get(User, rec.user_id)
+        if not user or not user.is_active:
+            raise HTTPException(401, "inactive user")
+        return user
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        raise HTTPException(401, "missing bearer token")
+    payload = verify_token(auth[7:])
+    if not payload:
+        raise HTTPException(401, "invalid or expired token")
+    user = db.get(User, payload["sub"])
+    if not user or not user.is_active:
+        raise HTTPException(401, "inactive user")
+    if user.org_id != payload.get("org"):
+        raise HTTPException(401, "token org mismatch")
+    return user
+
+
+def require_role(user: User, allowed: set[str]):
+    if user.role not in allowed:
+        raise HTTPException(403, f"role {user.role} not permitted")
+
+
+def org_or_404(db, org_id, model, label="resource"):
+    obj = db.get(model, org_id) if isinstance(model, type) else None
+    return obj
+
+
+def scoped(db, model, org_id, id_value):
+    obj = db.execute(select(model).where(model.id == id_value, model.org_id == org_id)).scalar_one_or_none()
+    if not obj:
+        raise HTTPException(404, "not found in your organization")
+    return obj
+
+
+def paginate(q, page: int, size: int):
+    total = q.order_by(None).count()
+    items = q.offset((page - 1) * size).limit(size).all()
+    return {"items": items, "total": total, "page": page, "size": size}
+
+
+# ---------- system ----------
+@app.get("/health")
+def health():
+    return {"status": "ok", "service": "match", "version": "1.0.0"}
+
+
+@app.get("/ready")
+def ready(db: Session = Depends(get_db)):
+    try:
+        db.execute(select(func.count()).select_from(Organization))
+        return {"status": "ready", "database": "ok"}
+    except Exception as e:
+        raise HTTPException(503, f"database not ready: {e}")
+
+
+# ---------- auth / org / users ----------
+class RegisterIn(BaseModel):
+    org_name: str = Field(min_length=1, max_length=200)
+    email: str = Field(min_length=3, max_length=320)
+    password: str = Field(min_length=8, max_length=200)
+
+
+class LoginIn(BaseModel):
+    email: str
+    password: str
+
+
+@app.post("/api/v1/auth/register", status_code=201)
+def register(body: RegisterIn, db: Session = Depends(get_db)):
+    if "@" not in body.email:
+        raise HTTPException(422, "invalid email")
+    existing = db.execute(select(User).where(User.email == body.email)).scalar_one_or_none()
+    if existing:
+        raise HTTPException(409, "email already registered")
+    org = Organization(name=body.org_name, require_separation_of_duties=True, require_import_approval=True)
+    db.add(org); db.flush()
+    user = User(org_id=org.id, email=body.email.lower(), password_hash=hash_password(body.password), role="owner")
+    db.add(user); db.flush()
+    append_audit(db, org.id, user.id, user.email, "org.registered", "organization", org.id)
+    db.commit()
+    token = create_token(user.id, org.id, user.role)
+    return {"access_token": token, "token_type": "bearer", "org_id": org.id, "user_id": user.id, "role": user.role}
+
+
+@app.post("/api/v1/auth/login")
+def login(body: LoginIn, db: Session = Depends(get_db)):
+    user = db.execute(select(User).where(User.email == body.email.lower())).scalar_one_or_none()
+    if not user or not verify_password(body.password, user.password_hash):
+        raise HTTPException(401, "invalid credentials")
+    if not user.is_active:
+        raise HTTPException(401, "user inactive")
+    return {"access_token": create_token(user.id, user.org_id, user.role), "token_type": "bearer",
+            "org_id": user.org_id, "user_id": user.id, "role": user.role}
+
+
+@app.get("/api/v1/auth/me")
+def me(user: User = Depends(get_current_user)):
+    return {"id": user.id, "email": user.email, "role": user.role, "org_id": user.org_id}
+
+
+class UserIn(BaseModel):
+    email: str
+    password: str = Field(min_length=8)
+    role: str
+
+
+@app.post("/api/v1/users", status_code=201)
+def create_user(body: UserIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, ADMIN_ROLES)
+    if body.role not in ROLES:
+        raise HTTPException(422, f"invalid role {body.role}")
+    if db.execute(select(User).where(User.org_id == user.org_id, User.email == body.email.lower())).scalar_one_or_none():
+        raise HTTPException(409, "user exists in org")
+    u = User(org_id=user.org_id, email=body.email.lower(), password_hash=hash_password(body.password), role=body.role)
+    db.add(u); db.flush()
+    append_audit(db, user.org_id, user.id, user.email, "user.created", "user", u.id, payload={"role": body.role})
+    db.commit()
+    return {"id": u.id, "email": u.email, "role": u.role}
+
+
+@app.get("/api/v1/users")
+def list_users(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, ADMIN_ROLES | {"auditor"})
+    rows = db.execute(select(User).where(User.org_id == user.org_id).order_by(User.created_at)).scalars().all()
+    return [{"id": u.id, "email": u.email, "role": u.role, "is_active": u.is_active} for u in rows]
+
+
+@app.post("/api/v1/api-keys", status_code=201)
+def create_api_key(body: dict, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, ADMIN_ROLES)
+    key = new_api_key()
+    rec = ApiKey(org_id=user.org_id, user_id=user.id, key_hash=hash_api_key(key), label=str(body.get("label", ""))[:120])
+    db.add(rec); db.flush()
+    append_audit(db, user.org_id, user.id, user.email, "apikey.created", "api_key", rec.id)
+    db.commit()
+    return {"id": rec.id, "api_key": key, "warning": "store this key now; only its hash is retained"}
+
+
+# ---------- accounts / sources / profiles ----------
+class AccountIn(BaseModel):
+    name: str
+    account_type: str = "bank"
+    currency: str | None = None
+
+
+@app.post("/api/v1/accounts", status_code=201)
+def create_account(body: AccountIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, WRITE_ROLES)
+    a = FinancialAccount(org_id=user.org_id, name=body.name, account_type=body.account_type,
+                         currency=body.currency.upper() if body.currency else None)
+    db.add(a); db.flush()
+    append_audit(db, user.org_id, user.id, user.email, "account.created", "financial_account", a.id)
+    db.commit()
+    return {"id": a.id, "name": a.name, "account_type": a.account_type, "currency": a.currency}
+
+
+@app.get("/api/v1/accounts")
+def list_accounts(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    rows = db.execute(select(FinancialAccount).where(FinancialAccount.org_id == user.org_id)).scalars().all()
+    return [{"id": a.id, "name": a.name, "account_type": a.account_type, "currency": a.currency} for a in rows]
+
+
+class SourceIn(BaseModel):
+    account_id: str
+    name: str
+    kind: str = "file_import"
+
+
+@app.post("/api/v1/data-sources", status_code=201)
+def create_source(body: SourceIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, WRITE_ROLES)
+    scoped(db, FinancialAccount, user.org_id, body.account_id)
+    s = DataSource(org_id=user.org_id, account_id=body.account_id, name=body.name, kind=body.kind)
+    db.add(s); db.flush(); db.commit()
+    return {"id": s.id, "name": s.name, "account_id": s.account_id, "kind": s.kind}
+
+
+@app.get("/api/v1/data-sources")
+def list_sources(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    rows = db.execute(select(DataSource).where(DataSource.org_id == user.org_id)).scalars().all()
+    return [{"id": s.id, "name": s.name, "account_id": s.account_id, "kind": s.kind} for s in rows]
+
+
+class ProfileIn(BaseModel):
+    account_id: str
+    name: str
+    version: int = 1
+    config: dict
+
+
+@app.post("/api/v1/import-profiles", status_code=201)
+def create_profile(body: ProfileIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, WRITE_ROLES)
+    scoped(db, FinancialAccount, user.org_id, body.account_id)
+    cfg = body.config or {}
+    mapping = cfg.get("column_mapping", {})
+    for logical in ("external_reference", "amount", "currency", "transaction_date"):
+        if logical not in mapping:
+            raise HTTPException(422, f"column_mapping missing {logical}")
+    p = ImportProfile(org_id=user.org_id, account_id=body.account_id, name=body.name,
+                      version=body.version, config=cfg, created_by=user.id)
+    db.add(p)
+    try:
+        db.flush()
+    except Exception:
+        db.rollback(); raise HTTPException(409, "profile name+version already exists")
+    append_audit(db, user.org_id, user.id, user.email, "import_profile.created", "import_profile", p.id,
+                 payload={"name": body.name, "version": body.version})
+    db.commit()
+    return {"id": p.id, "name": p.name, "version": p.version, "config": p.config}
+
+
+@app.get("/api/v1/import-profiles")
+def list_profiles(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    rows = db.execute(select(ImportProfile).where(ImportProfile.org_id == user.org_id).order_by(ImportProfile.created_at)).scalars().all()
+    return [{"id": p.id, "name": p.name, "version": p.version, "account_id": p.account_id, "config": p.config} for p in rows]
+
+
+# ---------- imports ----------
+@app.post("/api/v1/imports", status_code=201)
+async def create_import(profile_id: str = Form(...), account_id: str = Form(...),
+                        file: UploadFile = File(...),
+                        db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, WRITE_ROLES)
+    profile = scoped(db, ImportProfile, user.org_id, profile_id)
+    scoped(db, FinancialAccount, user.org_id, account_id)
+    data = await file.read()
+    try:
+        file_type = sniff_and_validate_file(file.filename or "", data)
+    except ImportFailure as e:
+        raise HTTPException(422, str(e))
+    checksum = hashlib.sha256(data).hexdigest()
+    dup = db.execute(select(ImportBatch).where(ImportBatch.org_id == user.org_id,
+                                               ImportBatch.checksum == checksum)).scalar_one_or_none()
+    if dup:
+        raise HTTPException(409, f"duplicate upload: same checksum as batch {dup.id} (status {dup.status})")
+    try:
+        rows = extract_rows(file_type, data)
+    except ImportFailure as e:
+        raise HTTPException(422, str(e))
+    batch = ImportBatch(org_id=user.org_id, profile_id=profile.id, account_id=account_id,
+                        uploaded_by=user.id, original_filename=Path_name(file.filename),
+                        stored_path="", checksum=checksum, file_type=file_type, status="STAGED",
+                        total_rows=len(rows))
+    db.add(batch); db.flush()
+    path = store_original(user.org_id, batch.id, file.filename or "upload", data)
+    batch.stored_path = str(path)
+    valid = invalid = dups = 0
+    totals: dict[str, Decimal] = {}
+    # existing committed keys for duplicate-candidate detection
+    existing_keys = set()
+    for t in db.execute(select(NormalizedTransaction).where(NormalizedTransaction.org_id == user.org_id)).scalars().all():
+        existing_keys.add((t.external_reference, str(t.signed_amount), t.currency, t.transaction_at.date().isoformat()))
+    seen_in_file = set()
+    for row in rows:
+        norm, errors = validate_and_normalize_preview(row, profile.config)
+        is_dup = False
+        if norm:
+            key = (norm["external_reference"], str(norm["signed_amount"]), norm["currency"],
+                   norm["transaction_at"].date().isoformat())
+            if key in existing_keys or key in seen_in_file:
+                is_dup = True; dups += 1
+            seen_in_file.add(key)
+        else:
+            invalid += 1
+        if not errors:
+            valid += 1
+        raw_evidence = {k: v for k, v in row.items() if k != "_row_number"}
+        db.add(SourceRecord(org_id=user.org_id, batch_id=batch.id, row_number=int(row.get("_row_number", 0)),
+                            raw=raw_evidence, validation_errors=errors,
+                            is_valid=not errors, duplicate_candidate=is_dup))
+        if norm:
+            totals[norm["currency"]] = totals.get(norm["currency"], Decimal(0)) + norm["signed_amount"]
+    batch.valid_rows = valid; batch.invalid_rows = len(rows) - valid if errors else sum(
+        1 for _ in [0]) * 0 + (len(rows) - valid)
+    batch.duplicate_rows = dups
+    batch.control_total_by_currency = {k: str(v) for k, v in totals.items()}
+    append_audit(db, user.org_id, user.id, user.email, "import.staged", "import_batch", batch.id,
+                 payload={"rows": len(rows), "valid": valid, "invalid": batch.invalid_rows,
+                          "duplicates": dups, "checksum": checksum})
+    db.commit()
+    return {"id": batch.id, "status": batch.status, "total_rows": batch.total_rows,
+            "valid_rows": batch.valid_rows, "invalid_rows": batch.invalid_rows,
+            "duplicate_rows": batch.duplicate_rows, "checksum": checksum,
+            "control_total_by_currency": batch.control_total_by_currency,
+            "file_type": file_type}
+
+
+def Path_name(n):
+    from pathlib import Path
+    return Path(n or "upload").name[:500]
+
+
+@app.get("/api/v1/imports")
+def list_imports(db: Session = Depends(get_db), user: User = Depends(get_current_user),
+                 page: int = Query(1, ge=1), size: int = Query(50, ge=1, le=200)):
+    q = select(ImportBatch).where(ImportBatch.org_id == user.org_id).order_by(ImportBatch.created_at.desc())
+    total = db.execute(select(func.count()).select_from(ImportBatch).where(ImportBatch.org_id == user.org_id)).scalar()
+    rows = db.execute(q.offset((page - 1) * size).limit(size)).scalars().all()
+    return {"items": [{"id": b.id, "status": b.status, "original_filename": b.original_filename,
+                       "file_type": b.file_type, "total_rows": b.total_rows, "valid_rows": b.valid_rows,
+                       "invalid_rows": b.invalid_rows, "duplicate_rows": b.duplicate_rows,
+                       "control_total_by_currency": b.control_total_by_currency,
+                       "created_at": b.created_at.isoformat() if b.created_at else None} for b in rows],
+            "total": total, "page": page, "size": size}
+
+
+@app.get("/api/v1/imports/{batch_id}")
+def get_import(batch_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    b = scoped(db, ImportBatch, user.org_id, batch_id)
+    return {"id": b.id, "status": b.status, "total_rows": b.total_rows, "valid_rows": b.valid_rows,
+            "invalid_rows": b.invalid_rows, "duplicate_rows": b.duplicate_rows,
+            "control_total_by_currency": b.control_total_by_currency, "checksum": b.checksum,
+            "uploaded_by": b.uploaded_by, "committed_by": b.committed_by}
+
+
+@app.get("/api/v1/imports/{batch_id}/rows")
+def import_rows(batch_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user),
+                page: int = Query(1, ge=1), size: int = Query(100, ge=1, le=500),
+                only_invalid: bool = False):
+    scoped(db, ImportBatch, user.org_id, batch_id)
+    q = select(SourceRecord).where(SourceRecord.batch_id == batch_id)
+    if only_invalid:
+        q = q.where(SourceRecord.is_valid.is_(False))
+    q = q.order_by(SourceRecord.row_number)
+    total = db.execute(select(func.count()).select_from(SourceRecord).where(SourceRecord.batch_id == batch_id)
+                       .where(SourceRecord.is_valid.is_(False)) if only_invalid else
+                       select(func.count()).select_from(SourceRecord).where(SourceRecord.batch_id == batch_id)).scalar()
+    rows = db.execute(q.offset((page - 1) * size).limit(size)).scalars().all()
+    return {"items": [{"id": r.id, "row_number": r.row_number, "raw": r.raw,
+                       "validation_errors": r.validation_errors, "is_valid": r.is_valid,
+                       "duplicate_candidate": r.duplicate_candidate} for r in rows],
+            "total": total, "page": page, "size": size}
+
+
+@app.post("/api/v1/imports/{batch_id}/commit")
+def commit_import(batch_id: str, body: dict, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, WRITE_ROLES | DECIDE_ROLES)
+    b = scoped(db, ImportBatch, user.org_id, batch_id)
+    if b.status != "STAGED":
+        raise HTTPException(409, f"batch cannot be committed from status {b.status}")
+    org = db.get(Organization, user.org_id)
+    if org and org.require_import_approval and b.uploaded_by == user.id and user.role not in ADMIN_ROLES:
+        # Maker-checker: uploader cannot commit own import when policy on (owner/admin exempt bootstrap)
+        raise HTTPException(403, "maker-checker: import uploader cannot commit this batch; a second operator must commit")
+    if b.invalid_rows > 0 and not body.get("accept_invalid_excluded"):
+        raise HTTPException(422, "batch has invalid rows; review them and pass accept_invalid_excluded=true to commit valid rows only (invalid rows are preserved, never imported)")
+    created = commit_batch(db, b, user.id)
+    b.status = "COMMITTED"; b.committed_by = user.id; b.committed_at = datetime.now(timezone.utc)
+    db.add(Approval(org_id=user.org_id, entity_type="import_batch", entity_id=b.id,
+                    actor_id=user.id, action="commit_import", reason=str(body.get("reason", ""))))
+    append_audit(db, user.org_id, user.id, user.email, "import.committed", "import_batch", b.id,
+                 reason=str(body.get("reason", "")), payload={"created_transactions": created})
+    db.commit()
+    return {"id": b.id, "status": b.status, "created_transactions": created}
+
+
+# ---------- transactions ----------
+@app.get("/api/v1/transactions")
+def list_transactions(db: Session = Depends(get_db), user: User = Depends(get_current_user),
+                      page: int = Query(1, ge=1), size: int = Query(100, ge=1, le=500),
+                      currency: str | None = None, batch_id: str | None = None, q_text: str | None = None):
+    query = select(NormalizedTransaction).where(NormalizedTransaction.org_id == user.org_id)
+    if currency:
+        query = query.where(NormalizedTransaction.currency == currency.upper())
+    if batch_id:
+        query = query.where(NormalizedTransaction.import_batch_id == batch_id)
+    if q_text:
+        query = query.where(NormalizedTransaction.external_reference.ilike(f"%{q_text}%"))
+    total = db.execute(select(func.count()).select_from(query.subquery())).scalar()
+    rows = db.execute(query.order_by(NormalizedTransaction.transaction_at.desc())
+                      .offset((page - 1) * size).limit(size)).scalars().all()
+    return {"items": [txn_dict(t) for t in rows], "total": total, "page": page, "size": size}
+
+
+@app.get("/api/v1/transactions/{txn_id}")
+def get_transaction(txn_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    t = scoped(db, NormalizedTransaction, user.org_id, txn_id)
+    src = db.get(SourceRecord, t.source_record_id)
+    return {**txn_dict(t), "source_record": {"raw": src.raw if src else None,
+            "row_number": src.row_number if src else None,
+            "validation_errors": src.validation_errors if src else None}}
+
+
+# ---------- rules ----------
+class RuleIn(BaseModel):
+    name: str
+    version: int
+    config: dict = {}
+
+
+@app.post("/api/v1/rules", status_code=201)
+def create_rule(body: RuleIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, WRITE_ROLES)
+    cfg = {"date_tolerance_days": 3, "reference_normalization": "trim", "auto_confirm_exact": True,
+           "max_group_size": 4, "candidate_search_limit": 20000, "group_candidate_cap": 50,
+           "suggest_unique_amount": True}
+    cfg.update(body.config or {})
+    r = ReconciliationRule(org_id=user.org_id, name=body.name, version=body.version, config=cfg, created_by=user.id)
+    db.add(r)
+    try:
+        db.flush()
+    except Exception:
+        db.rollback(); raise HTTPException(409, "rule name+version exists (rules are immutable versions)")
+    append_audit(db, user.org_id, user.id, user.email, "rule.created", "reconciliation_rule", r.id,
+                 payload={"name": body.name, "version": body.version})
+    db.commit()
+    return {"id": r.id, "name": r.name, "version": r.version, "config": r.config}
+
+
+@app.get("/api/v1/rules")
+def list_rules(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    rows = db.execute(select(ReconciliationRule).where(ReconciliationRule.org_id == user.org_id)
+                      .order_by(ReconciliationRule.created_at.desc())).scalars().all()
+    return [{"id": r.id, "name": r.name, "version": r.version, "config": r.config} for r in rows]
+
+
+# ---------- runs ----------
+class RunIn(BaseModel):
+    rule_id: str
+    left_batch_ids: list[str]
+    right_batch_ids: list[str]
+
+
+@app.post("/api/v1/runs", status_code=201)
+def create_run(body: RunIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, WRITE_ROLES)
+    rule = scoped(db, ReconciliationRule, user.org_id, body.rule_id)
+    for bid in body.left_batch_ids + body.right_batch_ids:
+        b = scoped(db, ImportBatch, user.org_id, bid)
+        if b.status != "COMMITTED":
+            raise HTTPException(422, f"batch {bid} is not COMMITTED")
+    if set(body.left_batch_ids) & set(body.right_batch_ids):
+        raise HTTPException(422, "a batch cannot be on both sides")
+    left = db.execute(select(NormalizedTransaction).where(
+        NormalizedTransaction.org_id == user.org_id,
+        NormalizedTransaction.import_batch_id.in_(body.left_batch_ids))).scalars().all()
+    right = db.execute(select(NormalizedTransaction).where(
+        NormalizedTransaction.org_id == user.org_id,
+        NormalizedTransaction.import_batch_id.in_(body.right_batch_ids))).scalars().all()
+    run = ReconciliationRun(org_id=user.org_id, rule_id=rule.id, created_by=user.id,
+                            left_batch_ids=body.left_batch_ids, right_batch_ids=body.right_batch_ids,
+                            left_txn_ids=[t.id for t in left], right_txn_ids=[t.id for t in right],
+                            status="RUNNING")
+    db.add(run); db.flush()
+    try:
+        totals = run_reconciliation(db, run, list(left), list(right), rule.config or {})
+        run.status = "COMPLETED"
+    except Exception as e:
+        run.status = "FAILED"; run.control_totals = {"error": str(e)}
+        db.commit()
+        raise HTTPException(500, f"reconciliation failed: {e}")
+    append_audit(db, user.org_id, user.id, user.email, "run.completed", "reconciliation_run", run.id,
+                 payload={"control_totals": totals})
+    db.commit()
+    return {"id": run.id, "status": run.status, "control_totals": run.control_totals,
+            "candidate_search_truncated": run.candidate_search_truncated}
+
+
+@app.get("/api/v1/runs")
+def list_runs(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    rows = db.execute(select(ReconciliationRun).where(ReconciliationRun.org_id == user.org_id)
+                      .order_by(ReconciliationRun.created_at.desc()).limit(100)).scalars().all()
+    return [{"id": r.id, "status": r.status, "rule_id": r.rule_id, "control_totals": r.control_totals,
+             "candidate_search_truncated": r.candidate_search_truncated,
+             "created_at": r.created_at.isoformat() if r.created_at else None} for r in rows]
+
+
+def _run_or_404(db, org_id, run_id):
+    return scoped(db, ReconciliationRun, org_id, run_id)
+
+
+@app.get("/api/v1/runs/{run_id}")
+def get_run(run_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    r = _run_or_404(db, user.org_id, run_id)
+    return {"id": r.id, "status": r.status, "rule_id": r.rule_id, "control_totals": r.control_totals,
+            "left_batch_ids": r.left_batch_ids, "right_batch_ids": r.right_batch_ids,
+            "candidate_search_truncated": r.candidate_search_truncated,
+            "created_by": r.created_by, "finalized_by": r.finalized_by}
+
+
+@app.get("/api/v1/runs/{run_id}/matches")
+def run_matches(run_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user),
+                status_filter: str | None = None, page: int = Query(1, ge=1), size: int = Query(100, ge=1, le=500)):
+    _run_or_404(db, user.org_id, run_id)
+    q = select(MatchGroup).where(MatchGroup.run_id == run_id, MatchGroup.org_id == user.org_id)
+    if status_filter:
+        q = q.where(MatchGroup.status == status_filter)
+    total = db.execute(select(func.count()).select_from(q.subquery())).scalar()
+    rows = db.execute(q.order_by(MatchGroup.created_at).offset((page - 1) * size).limit(size)).scalars().all()
+    out = []
+    for g in rows:
+        members = db.execute(select(MatchGroupMember).where(MatchGroupMember.group_id == g.id)).scalars().all()
+        out.append({"id": g.id, "classification": g.classification, "status": g.status,
+                    "currency": g.currency, "left_total": money_str(g.left_total, g.currency),
+                    "right_total": money_str(g.right_total, g.currency), "fee_total": money_str(g.fee_total, g.currency),
+                    "evidence": g.evidence,
+                    "members": [{"transaction_id": m.transaction_id, "side": m.side} for m in members]})
+    return {"items": out, "total": total, "page": page, "size": size}
+
+
+@app.get("/api/v1/runs/{run_id}/candidates")
+def run_candidates(run_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    _run_or_404(db, user.org_id, run_id)
+    rows = db.execute(select(MatchCandidate).where(MatchCandidate.run_id == run_id,
+                                                   MatchCandidate.org_id == user.org_id).limit(500)).scalars().all()
+    return [{"id": c.id, "left_txn_id": c.left_txn_id, "right_txn_id": c.right_txn_id,
+             "classification": c.classification, "evidence": c.evidence, "score_basis": c.score_basis} for c in rows]
+
+
+@app.post("/api/v1/matches/{group_id}/confirm")
+def confirm_match(group_id: str, body: dict, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, DECIDE_ROLES)
+    g = scoped(db, MatchGroup, user.org_id, group_id)
+    run = db.get(ReconciliationRun, g.run_id)
+    if run and run.status == "FINALIZED":
+        raise HTTPException(409, "run is finalized; finalized runs are immutable")
+    if g.status not in ("SUGGESTED", "AMBIGUOUS"):
+        raise HTTPException(409, f"group in status {g.status} cannot be confirmed")
+    org = db.get(Organization, user.org_id)
+    if org and org.require_separation_of_duties and run and run.created_by == user.id and user.role not in ADMIN_ROLES:
+        raise HTTPException(403, "maker-checker: run creator cannot confirm matches when separation of duties is on")
+    prev = g.status
+    g.status = "CONFIRMED"
+    db.add(MatchDecision(org_id=user.org_id, group_id=g.id, actor_id=user.id, action="confirm",
+                         reason=str(body.get("reason", "")), previous_status=prev, new_status="CONFIRMED"))
+    db.add(Approval(org_id=user.org_id, entity_type="match_group", entity_id=g.id, actor_id=user.id,
+                    action="approve", reason=str(body.get("reason", ""))))
+    append_audit(db, user.org_id, user.id, user.email, "match.confirmed", "match_group", g.id,
+                 reason=str(body.get("reason", "")))
+    db.commit()
+    return {"id": g.id, "status": g.status}
+
+
+@app.post("/api/v1/matches/{group_id}/reject")
+def reject_match(group_id: str, body: dict, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, DECIDE_ROLES)
+    g = scoped(db, MatchGroup, user.org_id, group_id)
+    run = db.get(ReconciliationRun, g.run_id)
+    if run and run.status == "FINALIZED":
+        raise HTTPException(409, "run is finalized; finalized runs are immutable")
+    if g.status in ("REJECTED",):
+        raise HTTPException(409, "already rejected")
+    prev = g.status
+    g.status = "REJECTED"
+    db.add(MatchDecision(org_id=user.org_id, group_id=g.id, actor_id=user.id, action="reject",
+                         reason=str(body.get("reason", "")), previous_status=prev, new_status="REJECTED"))
+    append_audit(db, user.org_id, user.id, user.email, "match.rejected", "match_group", g.id,
+                 reason=str(body.get("reason", "")))
+    db.commit()
+    return {"id": g.id, "status": g.status}
+
+
+@app.get("/api/v1/runs/{run_id}/exceptions")
+def run_exceptions(run_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user),
+                   status_filter: str | None = None, page: int = Query(1, ge=1), size: int = Query(100, ge=1, le=500)):
+    _run_or_404(db, user.org_id, run_id)
+    q = select(ExceptionCase).where(ExceptionCase.run_id == run_id, ExceptionCase.org_id == user.org_id)
+    if status_filter:
+        q = q.where(ExceptionCase.status == status_filter)
+    total = db.execute(select(func.count()).select_from(q.subquery())).scalar()
+    rows = db.execute(q.order_by(ExceptionCase.created_at).offset((page - 1) * size).limit(size)).scalars().all()
+    return {"items": [exc_dict(e) for e in rows], "total": total, "page": page, "size": size}
+
+
+def exc_dict(e):
+    return {"id": e.id, "type": e.ex_type, "severity": e.severity, "status": e.status,
+            "currency": e.currency, "amount": money_str(e.amount, e.currency), "evidence": e.evidence,
+            "assigned_to": e.assigned_to, "resolution": e.resolution,
+            "run_id": e.run_id, "group_id": e.group_id}
+
+
+@app.get("/api/v1/exceptions")
+def list_exceptions(db: Session = Depends(get_db), user: User = Depends(get_current_user),
+                    status_filter: str | None = None, page: int = Query(1, ge=1), size: int = Query(100, ge=1, le=500)):
+    q = select(ExceptionCase).where(ExceptionCase.org_id == user.org_id)
+    if status_filter:
+        q = q.where(ExceptionCase.status == status_filter)
+    total = db.execute(select(func.count()).select_from(q.subquery())).scalar()
+    rows = db.execute(q.order_by(ExceptionCase.created_at.desc()).offset((page - 1) * size).limit(size)).scalars().all()
+    return {"items": [exc_dict(e) for e in rows], "total": total, "page": page, "size": size}
+
+
+class ExcAssign(BaseModel):
+    assigned_to: str
+
+
+@app.post("/api/v1/exceptions/{exc_id}/assign")
+def assign_exception(exc_id: str, body: ExcAssign, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, DECIDE_ROLES | WRITE_ROLES)
+    e = scoped(db, ExceptionCase, user.org_id, exc_id)
+    scoped(db, User, user.org_id, body.assigned_to)
+    e.assigned_to = body.assigned_to
+    if e.status == "OPEN":
+        e.status = "ASSIGNED"
+    append_audit(db, user.org_id, user.id, user.email, "exception.assigned", "exception", e.id,
+                 payload={"assigned_to": body.assigned_to})
+    db.commit()
+    return exc_dict(e)
+
+
+class ExcResolve(BaseModel):
+    resolution: str
+    status: str = "RESOLVED"
+
+
+@app.post("/api/v1/exceptions/{exc_id}/resolve")
+def resolve_exception(exc_id: str, body: ExcResolve, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, DECIDE_ROLES)
+    e = scoped(db, ExceptionCase, user.org_id, exc_id)
+    if e.status in ("RESOLVED", "REJECTED"):
+        raise HTTPException(409, "exception already closed; reopen first")
+    if body.status not in ("RESOLVED", "REJECTED"):
+        raise HTTPException(422, "status must be RESOLVED or REJECTED")
+    if not body.resolution.strip():
+        raise HTTPException(422, "resolution reason required")
+    e.status = body.status; e.resolution = body.resolution
+    e.resolved_by = user.id; e.resolved_at = datetime.now(timezone.utc)
+    db.add(Approval(org_id=user.org_id, entity_type="exception", entity_id=e.id, actor_id=user.id,
+                    action="approve" if body.status == "RESOLVED" else "reject", reason=body.resolution))
+    append_audit(db, user.org_id, user.id, user.email, "exception.resolved", "exception", e.id,
+                 reason=body.resolution, payload={"new_status": body.status})
+    db.commit()
+    return exc_dict(e)
+
+
+@app.post("/api/v1/exceptions/{exc_id}/reopen")
+def reopen_exception(exc_id: str, body: dict, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, DECIDE_ROLES)
+    e = scoped(db, ExceptionCase, user.org_id, exc_id)
+    if e.status not in ("RESOLVED", "REJECTED"):
+        raise HTTPException(409, f"cannot reopen from {e.status}")
+    e.status = "REOPENED"; e.resolved_by = None; e.resolved_at = None
+    append_audit(db, user.org_id, user.id, user.email, "exception.reopened", "exception", e.id,
+                 reason=str(body.get("reason", "")))
+    db.commit()
+    return exc_dict(e)
+
+
+@app.post("/api/v1/exceptions/{exc_id}/comments", status_code=201)
+def add_comment(exc_id: str, body: dict, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, WRITE_ROLES | DECIDE_ROLES)
+    e = scoped(db, ExceptionCase, user.org_id, exc_id)
+    text = str(body.get("body", "")).strip()
+    if not text:
+        raise HTTPException(422, "comment body required")
+    c = Comment(org_id=user.org_id, exception_id=e.id, author_id=user.id, body=text)
+    db.add(c); db.flush(); db.commit()
+    return {"id": c.id, "body": c.body}
+
+
+@app.get("/api/v1/exceptions/{exc_id}/comments")
+def list_comments(exc_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    scoped(db, ExceptionCase, user.org_id, exc_id)
+    rows = db.execute(select(Comment).where(Comment.exception_id == exc_id).order_by(Comment.created_at)).scalars().all()
+    return [{"id": c.id, "author_id": c.author_id, "body": c.body,
+             "created_at": c.created_at.isoformat() if c.created_at else None} for c in rows]
+
+
+# ---------- adjustments ----------
+class AdjustmentIn(BaseModel):
+    amount: str
+    currency: str
+    reason: str
+    run_id: str | None = None
+    exception_id: str | None = None
+
+
+@app.post("/api/v1/adjustments", status_code=201)
+def create_adjustment(body: AdjustmentIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, WRITE_ROLES)
+    try:
+        amt = Decimal(body.amount)
+    except (InvalidOperation, ValueError):
+        raise HTTPException(422, "amount must be a decimal string (never float)")
+    cur = body.currency.upper()
+    try:
+        amt = quantize_money(amt, cur)
+    except FinancialError as e:
+        raise HTTPException(422, str(e))
+    if body.run_id:
+        scoped(db, ReconciliationRun, user.org_id, body.run_id)
+    if body.exception_id:
+        scoped(db, ExceptionCase, user.org_id, body.exception_id)
+    a = Adjustment(org_id=user.org_id, run_id=body.run_id, exception_id=body.exception_id,
+                   amount=amt, currency=cur, reason=body.reason, status="PENDING_APPROVAL", created_by=user.id)
+    db.add(a); db.flush()
+    append_audit(db, user.org_id, user.id, user.email, "adjustment.created", "adjustment", a.id,
+                 reason=body.reason, payload={"amount": str(amt), "currency": cur})
+    db.commit()
+    return {"id": a.id, "status": a.status, "amount": str(amt), "currency": cur}
+
+
+@app.post("/api/v1/adjustments/{adj_id}/approve")
+def approve_adjustment(adj_id: str, body: dict, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, DECIDE_ROLES)
+    a = scoped(db, Adjustment, user.org_id, adj_id)
+    if a.status != "PENDING_APPROVAL":
+        raise HTTPException(409, f"adjustment in {a.status}")
+    org = db.get(Organization, user.org_id)
+    if org and org.require_separation_of_duties and a.created_by == user.id:
+        raise HTTPException(403, "maker-checker: adjustment author cannot approve own adjustment")
+    a.status = "APPROVED"; a.approved_by = user.id; a.decided_at = datetime.now(timezone.utc)
+    db.add(Approval(org_id=user.org_id, entity_type="adjustment", entity_id=a.id, actor_id=user.id,
+                    action="approve", reason=str(body.get("reason", ""))))
+    append_audit(db, user.org_id, user.id, user.email, "adjustment.approved", "adjustment", a.id,
+                 reason=str(body.get("reason", "")))
+    db.commit()
+    return {"id": a.id, "status": a.status}
+
+
+@app.get("/api/v1/adjustments")
+def list_adjustments(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    rows = db.execute(select(Adjustment).where(Adjustment.org_id == user.org_id)
+                      .order_by(Adjustment.created_at.desc()).limit(200)).scalars().all()
+    return [{"id": a.id, "amount": money_str(a.amount, a.currency), "currency": a.currency, "reason": a.reason,
+             "status": a.status, "created_by": a.created_by, "approved_by": a.approved_by,
+             "run_id": a.run_id, "exception_id": a.exception_id} for a in rows]
+
+
+# ---------- finalize ----------
+@app.post("/api/v1/runs/{run_id}/finalize")
+def finalize_run(run_id: str, body: dict, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, DECIDE_ROLES)
+    r = _run_or_404(db, user.org_id, run_id)
+    if r.status == "FINALIZED":
+        raise HTTPException(409, "run already finalized (duplicate finalization prevented)")
+    if r.status != "COMPLETED":
+        raise HTTPException(409, f"cannot finalize run in {r.status}")
+    org = db.get(Organization, user.org_id)
+    if org and org.require_separation_of_duties and r.created_by == user.id and user.role not in ADMIN_ROLES:
+        raise HTTPException(403, "maker-checker: run creator cannot finalize own run")
+    open_high = db.execute(select(func.count()).select_from(ExceptionCase).where(
+        ExceptionCase.run_id == r.id, ExceptionCase.status.notin_(["RESOLVED", "REJECTED"]),
+        ExceptionCase.severity == "high")).scalar()
+    if open_high and not body.get("acknowledge_open_high_exceptions"):
+        raise HTTPException(422, f"{open_high} high-severity exceptions still open; resolve them or acknowledge explicitly")
+    suggested = db.execute(select(func.count()).select_from(MatchGroup).where(
+        MatchGroup.run_id == r.id, MatchGroup.status == "SUGGESTED")).scalar()
+    if suggested and not body.get("acknowledge_unconfirmed_suggestions"):
+        raise HTTPException(422, f"{suggested} suggested matches unconfirmed; confirm/reject or acknowledge")
+    r.status = "FINALIZED"; r.finalized_by = user.id; r.finalized_at = datetime.now(timezone.utc)
+    db.add(Approval(org_id=user.org_id, entity_type="reconciliation_run", entity_id=r.id, actor_id=user.id,
+                    action="finalize", reason=str(body.get("reason", ""))))
+    append_audit(db, user.org_id, user.id, user.email, "run.finalized", "reconciliation_run", r.id,
+                 reason=str(body.get("reason", "")))
+    db.commit()
+    return {"id": r.id, "status": r.status}
+
+
+# ---------- audit ----------
+@app.get("/api/v1/audit")
+def list_audit(db: Session = Depends(get_db), user: User = Depends(get_current_user),
+               page: int = Query(1, ge=1), size: int = Query(100, ge=1, le=500)):
+    q = select(AuditEvent).where(AuditEvent.org_id == user.org_id).order_by(AuditEvent.seq.desc())
+    total = db.execute(select(func.count()).select_from(AuditEvent).where(AuditEvent.org_id == user.org_id)).scalar()
+    rows = db.execute(q.offset((page - 1) * size).limit(size)).scalars().all()
+    return {"items": [{"seq": e.seq, "actor": e.actor_label, "action": e.action,
+                       "entity_type": e.entity_type, "entity_id": e.entity_id, "reason": e.reason,
+                       "event_hash": e.event_hash, "prev_hash": e.prev_hash,
+                       "created_at": e.created_at.isoformat() if e.created_at else None} for e in rows],
+            "total": total, "page": page, "size": size}
+
+
+@app.get("/api/v1/audit/verify")
+def verify_audit(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    return verify_chain(db, user.org_id)
+
+
+# ---------- reports & exports ----------
+def safe_csv_cell(v) -> str:
+    s = "" if v is None else str(v)
+    if s.lstrip(" \t").startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + s
+    return s
+
+
+@app.get("/api/v1/reports/overview")
+def overview(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    org = user.org_id
+    txn_count = db.execute(select(func.count()).select_from(NormalizedTransaction).where(NormalizedTransaction.org_id == org)).scalar()
+    matched_value = Decimal(0)
+    # confirmed match left totals
+    for (amt,) in db.execute(select(MatchGroup.left_total).where(MatchGroup.org_id == org, MatchGroup.status == "CONFIRMED")).all():
+        matched_value += Decimal(amt)
+    exc_open = db.execute(select(func.count()).select_from(ExceptionCase).where(
+        ExceptionCase.org_id == org, ExceptionCase.status.notin_(["RESOLVED", "REJECTED"]))).scalar()
+    pending_adj = db.execute(select(func.count()).select_from(Adjustment).where(
+        Adjustment.org_id == org, Adjustment.status == "PENDING_APPROVAL")).scalar()
+    pending_suggested = db.execute(select(func.count()).select_from(MatchGroup).where(
+        MatchGroup.org_id == org, MatchGroup.status == "SUGGESTED")).scalar()
+    batches = db.execute(select(func.count()).select_from(ImportBatch).where(ImportBatch.org_id == org)).scalar()
+    runs = db.execute(select(ReconciliationRun).where(ReconciliationRun.org_id == org)
+                      .order_by(ReconciliationRun.created_at.desc()).limit(5)).scalars().all()
+    totals_by_cur = {}
+    for cur, amt in db.execute(select(NormalizedTransaction.currency, func.sum(NormalizedTransaction.signed_amount))
+                                .where(NormalizedTransaction.org_id == org).group_by(NormalizedTransaction.currency)).all():
+        totals_by_cur[cur] = str(amt)
+    return {"total_transactions": txn_count, "import_batches": batches,
+            "confirmed_matched_value_sum_mixed_currencies_note": "sum across currencies is informational only; per-currency totals below are authoritative",
+            "confirmed_matched_value_informational": str(matched_value),
+            "totals_by_currency": totals_by_cur,
+            "open_exceptions": exc_open, "pending_adjustments": pending_adj,
+            "pending_suggested_matches": pending_suggested,
+            "recent_runs": [{"id": r.id, "status": r.status, "control_totals": r.control_totals} for r in runs]}
+
+
+@app.get("/api/v1/runs/{run_id}/export.csv")
+def export_run(run_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, WRITE_ROLES | DECIDE_ROLES | {"auditor"})
+    _run_or_404(db, user.org_id, run_id)
+    groups = db.execute(select(MatchGroup).where(MatchGroup.run_id == run_id)).scalars().all()
+    buf = io.StringIO()
+    import csv as _csv
+    w = _csv.writer(buf, lineterminator="\n")
+    w.writerow(["group_id", "classification", "status", "currency", "left_total", "right_total", "fee_total", "evidence"])
+    for g in groups:
+        w.writerow([safe_csv_cell(g.id), safe_csv_cell(g.classification), safe_csv_cell(g.status),
+                    safe_csv_cell(g.currency), safe_csv_cell(money_str(g.left_total, g.currency)),
+                    safe_csv_cell(money_str(g.right_total, g.currency)), safe_csv_cell(money_str(g.fee_total, g.currency)),
+                    safe_csv_cell(str(g.evidence))])
+    excs = db.execute(select(ExceptionCase).where(ExceptionCase.run_id == run_id)).scalars().all()
+    w.writerow([])
+    w.writerow(["exception_id", "type", "severity", "status", "currency", "amount", "evidence"])
+    for e in excs:
+        w.writerow([safe_csv_cell(e.id), safe_csv_cell(e.ex_type), safe_csv_cell(e.severity),
+                    safe_csv_cell(e.status), safe_csv_cell(e.currency or ""),
+                    safe_csv_cell(money_str(e.amount, e.currency)), safe_csv_cell(str(e.evidence))])
+    db.add(ExportRecord(org_id=user.org_id, run_id=run_id, created_by=user.id, row_count=len(groups) + len(excs)))
+    append_audit(db, user.org_id, user.id, user.email, "export.generated", "reconciliation_run", run_id,
+                 payload={"rows": len(groups) + len(excs)})
+    db.commit()
+    return PlainTextResponse(buf.getvalue(), media_type="text/csv",
+                             headers={"Content-Disposition": f'attachment; filename="run-{run_id}.csv"'})
+
+
+# ---------- SPA static serving (single-origin; eliminates dev-proxy 404s) ----------
+# When the built frontend exists (frontend/dist, or $FRONTEND_DIST), the API
+# serves it. This catch-all MUST stay last so real API routes win. Unknown
+# /api/* paths return a JSON 404 (never the SPA shell).
+from pathlib import Path as _Path
+from fastapi.responses import FileResponse as _FileResponse, JSONResponse as _JSONResponse
+
+_FRONTEND_DIST = _Path(os.environ.get(
+    "FRONTEND_DIST", str(_Path(__file__).resolve().parents[2] / "frontend" / "dist")))
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+def serve_spa(full_path: str):
+    if full_path.startswith("api/") or full_path in ("health", "ready", "docs", "openapi.json"):
+        return _JSONResponse({"detail": "Not Found"}, status_code=404)
+    candidate = (_FRONTEND_DIST / full_path).resolve() if full_path else _FRONTEND_DIST / "index.html"
+    if full_path and candidate.is_file() and str(candidate).startswith(str(_FRONTEND_DIST.resolve())):
+        return _FileResponse(candidate)
+    index = _FRONTEND_DIST / "index.html"
+    if index.is_file():
+        return _FileResponse(index)
+    return _JSONResponse(
+        {"detail": "Frontend not built. Run: npm run build --prefix frontend (or use the Vite dev server on :5173)."},
+        status_code=404)

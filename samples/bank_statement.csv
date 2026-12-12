@@ -1,0 +1,3 @@
+reference,amount,currency,type,date,fee,related_ref
+ORD-1001,250.00,USD,bank_credit,2026-02-04,,
+BANK-FEE-1,-7.50,USD,fee,2026-02-04,,

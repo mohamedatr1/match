@@ -1,0 +1,38 @@
+# OPERATIONS.md
+
+## Install (native, no Docker — verified path)
+```powershell
+.\start.bat        # builds UI; serves API+UI on http://127.0.0.1:8011 (first run: migrations + demo seed)
+```
+Health `/health`, readiness `/ready`, API docs `/docs` — all on :8011. Dev mode: `.\scripts\start.ps1 -Dev` (UI :5174).
+
+## Install (Docker Compose, optional)
+```bash
+cp .env.example .env   # set MATCH_SECRET (long random) + POSTGRES_PASSWORD
+docker compose up --build
+```
+Frontend http://localhost:5174 · API http://localhost:8011/docs.
+
+## Install (local dev, manual)
+See README.md. SQLite via `DATABASE_URL=sqlite:///./match.db` + `alembic upgrade head`; seed with `python -m app.seed` (synthetic demo account — change/remove for real use).
+
+## Live verification after starting
+```powershell
+.\.venv\Scripts\python scripts\e2e_live.py   # 25 checks: SPA serving, auth, import, run, approvals, finalize, export, audit
+```
+
+## Configuration
+`DATABASE_URL`, `MATCH_SECRET` (required in prod), `MATCH_STORAGE_DIR`, `TOKEN_TTL_SECONDS`, `MAX_FILE_BYTES`, `MAX_ROWS`, `MAX_COLUMNS`, `CORS_ORIGINS`.
+
+## Runbook essentials
+- **Migrations:** `alembic upgrade head` (backend container does this on start). Downgrade: `alembic downgrade -1` (baseline migration drops all tables — take a backup first).
+- **Audit verification:** `GET /api/v1/audit/verify` (any authenticated user) or call `app.audit.verify_chain`.
+- **Backup:** `pg_dump` the `match` database **and** snapshot the file-storage volume (`match-files`) together — originals are evidence. Encrypt backups at rest.
+- **Restore (rehearse before production):** start an empty Postgres, `alembic upgrade head`, restore the dump, remount the storage volume, then verify: login, `/ready`, audit-chain verification, and a sample run's control totals.
+- **TLS:** terminate HTTPS at your reverse proxy (nginx/ALB) in front of the frontend container; the API container stays private.
+- **Logs/metrics:** structured JSON-ish app logs go to stdout (12-factor); scrape `/health`+`/ready`; export generation and audit events provide business metrics (ExportRecord rows).
+- **Retention:** configure at the storage/database layer (no auto-delete of financial records exists by design); deletion, if legally required, must be a documented, audited procedure — never ad-hoc row deletes.
+- **Upgrade/rollback:** take backup → build new image → `alembic upgrade head` → smoke test (login, import a synthetic file, verify audit) → rollback = previous image + pre-upgrade backup restore.
+
+## Production checklist
+Long random `MATCH_SECRET`; strong DB password; TLS; encrypted volumes/backups; CORS allowlist set to your origin; demo seed account removed; audit head-hash anchored externally if tamper-resistance beyond app-level is required; restore rehearsed once.

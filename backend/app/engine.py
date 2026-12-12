@@ -1,0 +1,384 @@
+"""Deterministic reconciliation engine. No LLM, no floats, bounded search.
+Ambiguity is surfaced, never resolved by guessing."""
+from __future__ import annotations
+import itertools
+from collections import defaultdict
+from decimal import Decimal
+
+from sqlalchemy import select
+from .financial import quantize_money
+from .models import (ExceptionCase, MatchCandidate, MatchDecision, MatchGroup,
+                     MatchGroupMember, NormalizedTransaction, ReconciliationRun)
+
+COMPATIBLE = {
+    ("payment", "settlement"), ("payment", "payout"), ("payment", "payment"),
+    ("order", "settlement"), ("order", "payment"), ("settlement", "payout"),
+    ("bank_credit", "settlement"), ("bank_credit", "payout"), ("transfer", "transfer"),
+    ("fee", "fee"), ("chargeback", "chargeback"), ("refund", "refund"),
+    ("reversal", "reversal"),
+}
+
+
+def _types_compatible(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    return (a, b) in COMPATIBLE or (b, a) in COMPATIBLE
+
+
+def _days(a, b) -> float:
+    return abs((a - b).total_seconds()) / 86400.0
+
+
+def _norm_ref(r: str, mode: str) -> str:
+    r = (r or "").strip()
+    if mode == "trim_case":
+        return r.upper()
+    return r
+
+
+def _group_search(target: Decimal, candidates: list, max_size: int, limit: int):
+    """Bounded exact subset-sum. Returns (unique_solution_or_None, truncated_bool)."""
+    checked = 0
+    found = []
+    truncated = False
+    for size in range(2, max_size + 1):
+        for combo in itertools.combinations(candidates, size):
+            checked += 1
+            if checked > limit:
+                truncated = True
+                return None, truncated
+            if sum((c.signed_amount for c in combo), Decimal(0)) == target:
+                found.append(combo)
+                if len(found) > 1:
+                    return found, truncated  # ambiguous -> caller surfaces it
+    return found, truncated
+
+
+def run_reconciliation(db, run: ReconciliationRun, left: list, right: list, rule_cfg: dict) -> dict:
+    org_id = run.org_id
+    tol_days = int(rule_cfg.get("date_tolerance_days", 3))
+    ref_mode = rule_cfg.get("reference_normalization", "trim")
+    auto_exact = bool(rule_cfg.get("auto_confirm_exact", True))
+    max_group = int(rule_cfg.get("max_group_size", 4))
+    search_limit = int(rule_cfg.get("candidate_search_limit", 20000))
+    group_candidate_cap = int(rule_cfg.get("group_candidate_cap", 50))
+    truncated = False
+
+    left = sorted(left, key=lambda t: (t.external_reference, str(t.id)))
+    right = sorted(right, key=lambda t: (t.external_reference, str(t.id)))
+    matched_left: set[str] = set()
+    matched_right: set[str] = set()
+
+    def add_group(classification, status, currency, ltxns, rtxns, evidence, fee_total=Decimal(0)):
+        g = MatchGroup(org_id=org_id, run_id=run.id, classification=classification,
+                       status=status, currency=currency,
+                       left_total=sum((t.signed_amount for t in ltxns), Decimal(0)),
+                       right_total=sum((t.signed_amount for t in rtxns), Decimal(0)),
+                       fee_total=fee_total, evidence=evidence, rule_id=run.rule_id)
+        db.add(g); db.flush()
+        for t in ltxns:
+            db.add(MatchGroupMember(org_id=org_id, run_id=run.id, group_id=g.id, transaction_id=t.id, side="left"))
+            matched_left.add(t.id)
+        for t in rtxns:
+            db.add(MatchGroupMember(org_id=org_id, run_id=run.id, group_id=g.id, transaction_id=t.id, side="right"))
+            matched_right.add(t.id)
+        if status == "CONFIRMED" and classification == "EXACT_1_1":
+            db.add(MatchDecision(org_id=org_id, group_id=g.id, actor_id=run.created_by,
+                                 action="auto_confirm", reason="all mandatory exact conditions satisfied",
+                                 previous_status="SUGGESTED", new_status="CONFIRMED"))
+        return g
+
+    def add_exception(ex_type, severity, currency, amount, evidence, group=None):
+        db.add(ExceptionCase(org_id=org_id, run_id=run.id, group_id=group.id if group else None,
+                             ex_type=ex_type, severity=severity, currency=currency,
+                             amount=amount, evidence=evidence))
+
+    def add_candidate(l, r, classification, evidence):
+        db.add(MatchCandidate(org_id=org_id, run_id=run.id, left_txn_id=l.id, right_txn_id=r.id,
+                              classification=classification, evidence=evidence,
+                              score_basis=classification))
+
+    # ---- Phase 1: exact reference + amount + currency + compatible type ----
+    right_by_ref = defaultdict(list)
+    for r in right:
+        right_by_ref[(r.currency, _norm_ref(r.external_reference, ref_mode))].append(r)
+
+    # Currency-mismatch evidence: same ref, different currency
+    ref_any_currency = defaultdict(list)
+    for r in right:
+        ref_any_currency[_norm_ref(r.external_reference, ref_mode)].append(r)
+
+    used_in_ambiguous: set[str] = set()
+    # O(1) rival index: identical (currency, ref, amount) counts on the left.
+    left_exact_counts: dict = {}
+    for _t in left:
+        _k = (_t.currency, _norm_ref(_t.external_reference, ref_mode), _t.signed_amount)
+        left_exact_counts[_k] = left_exact_counts.get(_k, 0) + 1
+    for l in left:
+        key = (l.currency, _norm_ref(l.external_reference, ref_mode))
+        cands = [r for r in right_by_ref.get(key, [])
+                 if r.id not in matched_right and r.signed_amount == l.signed_amount
+                 and _types_compatible(l.transaction_type, r.transaction_type)
+                 and _days(l.transaction_at, r.transaction_at) <= tol_days]
+        if len(cands) == 1:
+            r = cands[0]
+            # uniqueness on left side too: indexed count of identical claims
+            rivals = left_exact_counts.get((l.currency, _norm_ref(l.external_reference, ref_mode), l.signed_amount), 0) > 1
+            if rivals:
+                used_in_ambiguous.add(l.id); used_in_ambiguous.add(r.id)
+                g = add_group("AMBIGUOUS", "AMBIGUOUS", l.currency, [l], [r],
+                              {"reason": "multiple left records claim same exact counterpart",
+                               "left_ref": l.external_reference, "amount": str(l.signed_amount)}, Decimal(l.fee_amount or 0))
+                add_exception("AMBIGUOUS_MATCH", "high", l.currency, l.signed_amount,
+                              {"group_id": g.id, "reason": "exact reference+amount is not unique"}, g)
+                continue
+            add_group("EXACT_1_1", "CONFIRMED" if auto_exact else "SUGGESTED", l.currency, [l], [r],
+                      {"matched_on": ["external_reference", "signed_amount", "currency", "transaction_type_compatible"],
+                       "date_tolerance_days": tol_days, "left_ref": l.external_reference,
+                       "right_ref": r.external_reference, "amount": str(l.signed_amount),
+                       "fee_amount": str(r.fee_amount or l.fee_amount or 0)})
+        elif len(cands) > 1:
+            for r in cands:
+                add_candidate(l, r, "AMBIGUOUS", {"reason": "multiple exact candidates", "amount": str(l.signed_amount)})
+            g = add_group("AMBIGUOUS", "AMBIGUOUS", l.currency, [l], cands,
+                          {"reason": f"{len(cands)} exact candidates for reference {l.external_reference}"})
+            add_exception("AMBIGUOUS_MATCH", "high", l.currency, l.signed_amount,
+                          {"group_id": g.id, "candidate_right_ids": [c.id for c in cands]}, g)
+
+    # ---- Phase 2: fee-adjusted gross vs net (by reference, then unique amount) ----
+    for l in left:
+        if l.id in matched_left:
+            continue
+        fee_l = l.fee_amount or Decimal(0)
+        for refs_mode in ("ref", "unique_amount"):
+            done = False
+            if refs_mode == "ref":
+                pool = [r for r in right_by_ref.get((l.currency, _norm_ref(l.external_reference, ref_mode)), [])
+                        if r.id not in matched_right]
+            else:
+                pool = [r for r in right if r.id not in matched_right and r.currency == l.currency]
+            cands = []
+            for r in pool:
+                fee_r = r.fee_amount or Decimal(0)
+                fee_total = fee_l + fee_r
+                if fee_total == 0:
+                    continue
+                # gross (left) == net (right) + fees, sign-aware via absolute for credits
+                if abs(l.signed_amount) == abs(r.signed_amount) + fee_total and _types_compatible(l.transaction_type, r.transaction_type) \
+                        and _days(l.transaction_at, r.transaction_at) <= tol_days:
+                    cands.append((r, fee_total))
+            if len(cands) == 1 and refs_mode == "unique_amount":
+                # require uniqueness: no other unmatched left also fee-matches this right
+                r = cands[0][0]
+                rivals = 0
+                for x in left:
+                    if x.id in matched_left or x.id == l.id:
+                        continue
+                    xf = (x.fee_amount or Decimal(0)) + (r.fee_amount or Decimal(0))
+                    if xf > 0 and abs(x.signed_amount) == abs(r.signed_amount) + xf:
+                        rivals += 1
+                if rivals:
+                    cands = []
+            if len(cands) == 1:
+                r, fee_total = cands[0]
+                add_group("FEE_ADJUSTED", "SUGGESTED", l.currency, [l], [r],
+                          {"matched_on": ["gross==net+fee", refs_mode],
+                           "gross": str(l.signed_amount), "net": str(r.signed_amount),
+                           "fee_total": str(fee_total),
+                           "left_fee": str(fee_l), "right_fee": str(r.fee_amount or 0),
+                           "fee_explains_difference": True}, fee_total)
+                done = True
+                break
+            if len(cands) > 1:
+                for r, _ in cands:
+                    add_candidate(l, r, "AMBIGUOUS", {"reason": "multiple fee-adjusted candidates"})
+                break
+        # fee discrepancy exception if same ref exists but neither exact nor fee explains
+        if l.id not in matched_left:
+            same_ref = [r for r in right_by_ref.get((l.currency, _norm_ref(l.external_reference, ref_mode)), [])
+                        if r.id not in matched_right]
+            if same_ref and same_ref[0].signed_amount != l.signed_amount:
+                r0 = same_ref[0]
+                add_exception("FEE_DISCREPANCY" if (l.fee_amount or r0.fee_amount) else "AMOUNT_DISCREPANCY",
+                              "medium", l.currency, l.signed_amount - r0.signed_amount,
+                              {"left_id": l.id, "right_id": r0.id, "left_amount": str(l.signed_amount),
+                               "right_amount": str(r0.signed_amount), "left_fee": str(l.fee_amount or 0),
+                               "right_fee": str(r0.fee_amount or 0),
+                               "difference": str(l.signed_amount - r0.signed_amount)})
+
+    # ---- Phase 3: refund / reversal linkage (by related_reference or reference) ----
+    for r in right:
+        if r.id in matched_right:
+            continue
+        if r.transaction_type in ("refund", "reversal", "chargeback"):
+            target_ref = r.related_reference or r.refund_reference or r.reversal_reference or r.external_reference
+            cands = [l for l in left if l.id not in matched_left and l.currency == r.currency
+                     and _norm_ref(target_ref, ref_mode) in (_norm_ref(l.external_reference, ref_mode), _norm_ref(l.related_reference or "", ref_mode))
+                     and abs(l.signed_amount) == abs(r.signed_amount)]
+            if len(cands) == 1:
+                l = cands[0]
+                cls = "REFUND_LINKED" if r.transaction_type == "refund" else (
+                    "REVERSAL_LINKED" if r.transaction_type == "reversal" else "CHARGEBACK_LINKED")
+                add_group(cls, "SUGGESTED", l.currency, [l], [r],
+                          {"linked_via": str(target_ref), "left_amount": str(l.signed_amount),
+                           "right_amount": str(r.signed_amount),
+                           "note": "refund/reversal linked by validated reference; not treated as duplicate"})
+
+    # ---- Phase 4: bounded grouped settlement ----
+    # 1:N : one left settled by multiple rights (sum exact)
+    for l in list(left):
+        if l.id in matched_left:
+            continue
+        pool = [r for r in right if r.id not in matched_right and r.currency == l.currency
+                and ((l.signed_amount >= 0) == (r.signed_amount >= 0))
+                and _days(l.transaction_at, r.transaction_at) <= max(tol_days, 30)
+                and _types_compatible(l.transaction_type, r.transaction_type)]
+        # prefer related-reference pool when available
+        related_pool = [r for r in pool if (r.related_reference and _norm_ref(r.related_reference, ref_mode) == _norm_ref(l.external_reference, ref_mode))]
+        if related_pool:
+            pool = related_pool
+        if len(pool) > group_candidate_cap:
+            pool = pool[:group_candidate_cap]
+            truncated = True
+        if len(pool) < 2:
+            continue
+        sols, trunc = _group_search(l.signed_amount, pool, max_group, search_limit)
+        truncated = truncated or trunc
+        if trunc:
+            continue
+        if sols and len(sols) == 1:
+            combo = list(sols[0])
+            # ensure none already claimed
+            if any(c.id in matched_right for c in combo):
+                continue
+            add_group("PARTIAL_SETTLEMENT_1_N", "SUGGESTED", l.currency, [l], combo,
+                      {"matched_on": ["exact_sum"], "target": str(l.signed_amount),
+                       "parts": [str(c.signed_amount) for c in combo],
+                       "note": "grouped/partial settlement requires human confirmation by default"})
+        elif sols and len(sols) > 1:
+            add_exception("AMBIGUOUS_MATCH", "high", l.currency, l.signed_amount,
+                          {"left_id": l.id, "reason": f"{len(sols)} distinct subsets sum to target; ambiguous"})
+
+    # N:1 : multiple lefts represented by one right
+    for r in list(right):
+        if r.id in matched_right:
+            continue
+        pool = [l for l in left if l.id not in matched_left and l.currency == r.currency
+                and ((l.signed_amount >= 0) == (r.signed_amount >= 0))
+                and _days(l.transaction_at, r.transaction_at) <= max(tol_days, 30)
+                and _types_compatible(l.transaction_type, r.transaction_type)]
+        if len(pool) > group_candidate_cap:
+            pool = pool[:group_candidate_cap]; truncated = True
+        if len(pool) < 2:
+            continue
+        sols, trunc = _group_search(r.signed_amount, pool, max_group, search_limit)
+        truncated = truncated or trunc
+        if trunc:
+            continue
+        if sols and len(sols) == 1:
+            combo = list(sols[0])
+            if any(c.id in matched_left for c in combo):
+                continue
+            add_group("AGGREGATED_SETTLEMENT_N_1", "SUGGESTED", r.currency, combo, [r],
+                      {"matched_on": ["exact_sum"], "target": str(r.signed_amount),
+                       "parts": [str(c.signed_amount) for c in combo],
+                       "note": "grouped settlement requires human confirmation by default"})
+        elif sols and len(sols) > 1:
+            add_exception("AMBIGUOUS_MATCH", "high", r.currency, r.signed_amount,
+                          {"right_id": r.id, "reason": f"{len(sols)} distinct subsets sum to target; ambiguous"})
+
+    # ---- Phase 5: unique amount-only suggestion (never auto-confirm) ----
+    if rule_cfg.get("suggest_unique_amount", True):
+        # index unmatched lefts by (currency, amount) for O(1) rival checks
+        unmatched_amt_counts: dict = {}
+        for _t in left:
+            if _t.id not in matched_left:
+                _k = (_t.currency, _t.signed_amount)
+                unmatched_amt_counts[_k] = unmatched_amt_counts.get(_k, 0) + 1
+        right_by_cur_amt: dict = {}
+        for _t in right:
+            if _t.id not in matched_right:
+                right_by_cur_amt.setdefault((_t.currency, _t.signed_amount), []).append(_t)
+        for l in left:
+            if l.id in matched_left:
+                continue
+            cands = [r for r in right_by_cur_amt.get((l.currency, l.signed_amount), [])
+                     if r.id not in matched_right
+                     and _types_compatible(l.transaction_type, r.transaction_type)
+                     and _days(l.transaction_at, r.transaction_at) <= tol_days]
+            if len(cands) == 1:
+                r = cands[0]
+                rivals = unmatched_amt_counts.get((l.currency, r.signed_amount), 0) > 1
+                if not rivals:
+                    add_candidate(l, r, "SUGGESTED_UNIQUE_AMOUNT",
+                                  {"reason": "unique amount+currency+date candidate; reference differs",
+                                   "left_ref": l.external_reference, "right_ref": r.external_reference})
+                    # also materialize as SUGGESTED group so UI can confirm
+                    add_group("SUGGESTED_UNIQUE_AMOUNT", "SUGGESTED", l.currency, [l], [r],
+                              {"matched_on": ["amount", "currency", "date_window"],
+                               "left_ref": l.external_reference, "right_ref": r.external_reference})
+
+    # ---- Leftovers: exceptions (nothing hidden) ----
+    for l in left:
+        if l.id not in matched_left:
+            # date discrepancy hint: same ref+amount exists but outside tolerance
+            hint = None
+            for r in right:
+                if r.currency == l.currency and _norm_ref(r.external_reference, ref_mode) == _norm_ref(l.external_reference, ref_mode) \
+                        and r.signed_amount == l.signed_amount and r.id not in matched_right:
+                    hint = {"right_id": r.id, "days_apart": _days(l.transaction_at, r.transaction_at),
+                            "reason": "same reference and amount but outside date tolerance"}
+                    break
+            ex_type = "DUPLICATE_CANDIDATE" if l.duplicate_candidate else "UNMATCHED_LEFT"
+            add_exception(ex_type, "medium", l.currency, l.signed_amount,
+                          {"transaction_id": l.id, "external_reference": l.external_reference,
+                           "amount": str(l.signed_amount), **(hint or {})})
+    for r in right:
+        if r.id not in matched_right:
+            ex_type = "DUPLICATE_CANDIDATE" if r.duplicate_candidate else "UNMATCHED_RIGHT"
+            add_exception(ex_type, "medium", r.currency, r.signed_amount,
+                          {"transaction_id": r.id, "external_reference": r.external_reference,
+                           "amount": str(r.signed_amount)})
+    # currency mismatch: same ref exists only in another currency
+    for l in left:
+        if l.id in matched_left:
+            continue
+        others = ref_any_currency.get(_norm_ref(l.external_reference, ref_mode), [])
+        diff_cur = [r for r in others if r.currency != l.currency]
+        if diff_cur:
+            add_exception("CURRENCY_MISMATCH", "high", l.currency, l.signed_amount,
+                          {"left_id": l.id, "right_ids": [r.id for r in diff_cur],
+                           "right_currencies": [r.currency for r in diff_cur],
+                           "reason": "same reference in different currency; never matched by amount"})
+
+    run.candidate_search_truncated = truncated
+    totals = _control_totals(left, right, matched_left, matched_right)
+    totals["candidate_search_truncated"] = truncated
+    run.control_totals = totals
+    return totals
+
+
+def _control_totals(left, right, matched_left, matched_right) -> dict:
+    def agg(txns, matched):
+        by_cur = {}
+        fees = {}
+        for t in txns:
+            by_cur[t.currency] = by_cur.get(t.currency, Decimal(0)) + t.signed_amount
+            fees[t.currency] = fees.get(t.currency, Decimal(0)) + (t.fee_amount or Decimal(0))
+        return by_cur, fees
+    lb, lf = agg(left, matched_left)
+    rb, rf = agg(right, matched_right)
+    all_cur = sorted(set(lb) | set(rb))
+    residuals = {c: format(quantize_money(lb.get(c, Decimal(0)) - rb.get(c, Decimal(0)), c), "f") for c in all_cur}
+    return {
+        "left_count": len(left), "right_count": len(right),
+        "matched_left_count": len(matched_left), "matched_right_count": len(matched_right),
+        "unmatched_left_count": len(left) - len(matched_left),
+        "unmatched_right_count": len(right) - len(matched_right),
+        "left_totals_by_currency": {k: format(quantize_money(v, k), "f") for k, v in lb.items()},
+        "right_totals_by_currency": {k: format(quantize_money(v, k), "f") for k, v in rb.items()},
+        "left_fees_by_currency": {k: format(quantize_money(v, k), "f") for k, v in lf.items()},
+        "right_fees_by_currency": {k: format(quantize_money(v, k), "f") for k, v in rf.items()},
+        "residual_by_currency": residuals,
+        "note": "residual = left_total - right_total per currency (exact Decimal); nothing auto-balanced",
+    }

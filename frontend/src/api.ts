@@ -1,0 +1,43 @@
+const TOKEN_KEY = "match_token";
+export const getToken = () => localStorage.getItem(TOKEN_KEY);
+export const setToken = (t: string) => localStorage.setItem(TOKEN_KEY, t);
+export const clearToken = () => localStorage.removeItem(TOKEN_KEY);
+
+export class ApiUnreachableError extends Error {
+  constructor() {
+    super("Cannot reach the Match API server. Start the services first (scripts\\start.ps1), then retry. If you opened the Vite dev server (:5173) without the backend on :8000, the login request has nowhere to go.");
+  }
+}
+
+async function req(path: string, init: RequestInit = {}): Promise<any> {
+  const headers = new Headers(init.headers || {});
+  const token = getToken();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  if (init.body && typeof init.body === "string") headers.set("Content-Type", "application/json");
+  let res: Response;
+  try {
+    res = await fetch(path, { ...init, headers });
+  } catch {
+    throw new ApiUnreachableError();
+  }
+  const text = await res.text();
+  let data: any = text;
+  try { data = JSON.parse(text); } catch { /* csv/plain */ }
+  if (!res.ok) {
+    // A bare HTML/JSON "Not Found" from a dev proxy means the API wasn't routed.
+    const rawDetail = data && typeof data === "object" ? data.detail : undefined;
+    if (res.status === 404 && (rawDetail === "Not Found" || text.includes("<html"))) {
+      throw new ApiUnreachableError();
+    }
+    const msg = rawDetail || (data && data.message) || res.statusText;
+    throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+  }
+  return data;
+}
+export const api = {
+  get: (p: string) => req(p),
+  post: (p: string, body: any = {}) => req(p, { method: "POST", body: JSON.stringify(body) }),
+  postForm: (p: string, form: FormData) => req(p, { method: "POST", body: form }),
+};
+export const fmtAmount = (v: any) => (v === null || v === undefined ? "—" : String(v));
+export const fmtEv = (ev: any) => (ev ? Object.entries(ev).map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v) : v}`).join(" · ") : "—");

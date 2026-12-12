@@ -1,0 +1,40 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: match
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme-in-production}
+      POSTGRES_DB: match
+    volumes:
+      - match-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U match"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  backend:
+    build: ./backend
+    environment:
+      DATABASE_URL: postgresql+psycopg://match:${POSTGRES_PASSWORD:-changeme-in-production}@db:5432/match
+      MATCH_SECRET: ${MATCH_SECRET:-change-me-set-a-long-random-secret}
+      MATCH_STORAGE_DIR: /data/storage
+      MAX_FILE_BYTES: "10485760"
+    volumes:
+      - match-files:/data/storage
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8011:8000"
+
+  frontend:
+    build: ./frontend
+    depends_on:
+      - backend
+    ports:
+      - "5174:80"
+
+volumes:
+  match-db-data:
+  match-files:
