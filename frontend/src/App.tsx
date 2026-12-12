@@ -535,6 +535,11 @@ function Runs({ fail, ok }: any) {
     </div>
     {sel && <div className="card"><h2 style={{ marginTop: 0 }}>Match groups — run {sel.id.slice(0, 8)}…</h2>
       <p className="small muted">Left {sel.control_totals?.left_totals_by_currency ? fmtEv(sel.control_totals.left_totals_by_currency) : "—"} · Right {sel.control_totals?.right_totals_by_currency ? fmtEv(sel.control_totals.right_totals_by_currency) : "—"}</p>
+      {sel.control_totals && sel.control_totals.confirmed_left_count !== undefined && (
+        <p className="small muted" style={{ marginTop: 2 }}>
+          Left: {sel.control_totals.confirmed_left_count} confirmed · {sel.control_totals.pending_left_count} pending · {sel.control_totals.ambiguous_left_count} ambiguous · {sel.control_totals.unmatched_left_count} unmatched
+        </p>
+      )}
       <table><thead><tr><th>Classification</th><th>Status</th><th>Cur</th><th className="num">Left</th><th className="num">Right</th><th className="num">Fee</th><th>Evidence</th><th>Decision</th></tr></thead>
         <tbody>{matches.map((m) => <tr key={m.id}><td>{m.classification}</td><td><span className={pillClass(m.status)}>{m.status}</span></td><td>{m.currency}</td>
           <td className="num">{m.left_total}</td><td className="num">{m.right_total}</td><td className="num">{m.fee_total}</td>

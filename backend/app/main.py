@@ -7,18 +7,19 @@ from fastapi import (BackgroundTasks, Depends, FastAPI, File, Form, HTTPExceptio
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update as sa_update
 from sqlalchemy.orm import Session
 
 from .audit import append_audit, correlation_id_var, verify_chain
 from .database import Base, SessionLocal, engine, get_db
-from .engine import run_reconciliation
-from .financial import CURRENCY_MINOR_UNITS, FinancialError, quantize_money
+from .engine import recompute_run_totals, run_reconciliation
+from .financial import (CURRENCY_MINOR_UNITS, FinancialError, currency_metadata_version,
+                        quantize_money, validate_amount_for_currency)
 from .importer import (ImportFailure, commit_batch, extract_rows, sniff_and_validate_file,
                        store_original, validate_and_normalize_preview)
 from .models import (Adjustment, ApiKey, Approval, AuditEvent, Comment, Currency,
                      DataSource, ExceptionCase, ExportRecord, FinancialAccount,
-                     ImportBatch, ImportProfile, MatchCandidate, MatchDecision,
+                     ImportBatch, ImportProfile, Job, MatchCandidate, MatchDecision,
                      MatchGroup, MatchGroupMember, NormalizedTransaction,
                      Organization, ReconciliationRule, ReconciliationRun,
                      SourceRecord, User)
@@ -66,10 +67,13 @@ def startup():
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
     try:
-        if not db.execute(select(Currency)).scalars().first():
-            for code, minor in CURRENCY_MINOR_UNITS.items():
+        # Controlled metadata initialization: insert any missing ISO currencies,
+        # never overwrite existing (possibly newer-versioned) rows.
+        existing = {r.code for r in db.execute(select(Currency)).scalars().all()}
+        for code, minor in CURRENCY_MINOR_UNITS.items():
+            if code not in existing:
                 db.add(Currency(code=code, minor_units=minor, metadata_version=1))
-            db.commit()
+        db.commit()
     finally:
         db.close()
 
@@ -454,8 +458,10 @@ async def create_import(profile_id: str = Form(...), account_id: str = Form(...)
     for t in db.execute(select(NormalizedTransaction).where(NormalizedTransaction.org_id == user.org_id)).scalars().all():
         existing_keys.add((t.external_reference, str(t.signed_amount), t.currency, t.transaction_at.date().isoformat()))
     seen_in_file = set()
+    from .financial import load_currency_scales
+    scales = load_currency_scales(db)  # DB-authoritative currency scales for this import
     for row in rows:
-        norm, errors = validate_and_normalize_preview(row, profile.config)
+        norm, errors = validate_and_normalize_preview(row, profile.config, scales=scales)
         is_dup = False
         if norm:
             key = (norm["external_reference"], str(norm["signed_amount"]), norm["currency"],
@@ -625,39 +631,8 @@ class RunIn(BaseModel):
     async_mode: bool = False
 
 
-def _execute_run_bg(run_id: str) -> None:
-    """Background execution for async_mode runs (single-node worker via
-    BackgroundTasks; poll GET /runs/{id} for COMPLETED/FAILED)."""
-    from .database import SessionLocal as _SL
-    db = _SL()
-    try:
-        run = db.get(ReconciliationRun, run_id)
-        if not run:
-            return
-        rule = db.get(ReconciliationRule, run.rule_id)
-        left = [db.get(NormalizedTransaction, t) for t in run.left_txn_ids]
-        right = [db.get(NormalizedTransaction, t) for t in run.right_txn_ids]
-        left = [t for t in left if t]; right = [t for t in right if t]
-        totals = run_reconciliation(db, run, left, right, (rule.config if rule else {}) or {})
-        run.status = "COMPLETED"
-        append_audit(db, run.org_id, run.created_by, "system", "run.completed", "reconciliation_run", run.id,
-                     payload={"control_totals": totals, "async": True})
-        db.commit()
-    except Exception as e:
-        try:
-            run = db.get(ReconciliationRun, run_id)
-            if run:
-                run.status = "FAILED"; run.control_totals = {"error": str(e)}
-                db.commit()
-        except Exception:
-            db.rollback()
-    finally:
-        db.close()
-
-
 @app.post("/api/v1/runs", status_code=201)
-def create_run(body: RunIn, background: BackgroundTasks,
-               db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def create_run(body: RunIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     require_role(user, WRITE_ROLES)
     rule = scoped(db, ReconciliationRule, user.org_id, body.rule_id)
     for bid in body.left_batch_ids + body.right_batch_ids:
@@ -675,15 +650,18 @@ def create_run(body: RunIn, background: BackgroundTasks,
     run = ReconciliationRun(org_id=user.org_id, rule_id=rule.id, created_by=user.id,
                             left_batch_ids=body.left_batch_ids, right_batch_ids=body.right_batch_ids,
                             left_txn_ids=[t.id for t in left], right_txn_ids=[t.id for t in right],
-                            status="RUNNING")
+                            status="RUNNING",
+                            currency_metadata_version=currency_metadata_version(db))
     db.add(run); db.flush()
     if body.async_mode:
-        append_audit(db, user.org_id, user.id, user.email, "run.started", "reconciliation_run", run.id,
-                     payload={"async": True})
+        # Durable job: survives restarts; claimed by `python -m app.worker`.
+        job = Job(org_id=user.org_id, run_id=run.id, job_type="reconciliation_run", status="QUEUED")
+        db.add(job); db.flush()
+        append_audit(db, user.org_id, user.id, user.email, "run.queued", "reconciliation_run", run.id,
+                     payload={"async": True, "job_id": job.id})
         db.commit()
-        background.add_task(_execute_run_bg, run.id)
         return {"id": run.id, "status": "RUNNING", "control_totals": {},
-                "candidate_search_truncated": False}
+                "candidate_search_truncated": False, "job_id": job.id}
     try:
         totals = run_reconciliation(db, run, list(left), list(right), rule.config or {})
         run.status = "COMPLETED"
@@ -780,14 +758,23 @@ def confirm_match(group_id: str, body: dict, db: Session = Depends(get_db), user
     if org and org.require_separation_of_duties and run and run.created_by == user.id and user.role not in ADMIN_ROLES:
         raise HTTPException(403, "maker-checker: run creator cannot confirm matches when separation of duties is on")
     prev = g.status
-    g.status = "CONFIRMED"
+    # Atomic compare-and-swap: concurrent confirm/reject cannot both win.
+    res = db.execute(sa_update(MatchGroup).where(
+        MatchGroup.id == g.id, MatchGroup.org_id == user.org_id,
+        MatchGroup.status.in_(["SUGGESTED", "AMBIGUOUS"])).values(status="CONFIRMED"))
+    if res.rowcount != 1:
+        db.rollback()
+        raise HTTPException(409, "group was already decided by another request")
     db.add(MatchDecision(org_id=user.org_id, group_id=g.id, actor_id=user.id, action="confirm",
                          reason=str(body.get("reason", "")), previous_status=prev, new_status="CONFIRMED"))
     db.add(Approval(org_id=user.org_id, entity_type="match_group", entity_id=g.id, actor_id=user.id,
                     action="approve", reason=str(body.get("reason", ""))))
     append_audit(db, user.org_id, user.id, user.email, "match.confirmed", "match_group", g.id,
                  reason=str(body.get("reason", "")))
+    if run:
+        recompute_run_totals(db, run)
     db.commit()
+    db.refresh(g)
     return {"id": g.id, "status": g.status}
 
 
@@ -798,15 +785,24 @@ def reject_match(group_id: str, body: dict, db: Session = Depends(get_db), user:
     run = db.get(ReconciliationRun, g.run_id)
     if run and run.status == "FINALIZED":
         raise HTTPException(409, "run is finalized; finalized runs are immutable")
-    if g.status in ("REJECTED",):
-        raise HTTPException(409, "already rejected")
+    if g.status not in ("SUGGESTED", "AMBIGUOUS"):
+        # CONFIRMED groups are immutable here; REJECTED is terminal.
+        raise HTTPException(409, f"group in status {g.status} cannot be rejected")
     prev = g.status
-    g.status = "REJECTED"
+    res = db.execute(sa_update(MatchGroup).where(
+        MatchGroup.id == g.id, MatchGroup.org_id == user.org_id,
+        MatchGroup.status.in_(["SUGGESTED", "AMBIGUOUS"])).values(status="REJECTED"))
+    if res.rowcount != 1:
+        db.rollback()
+        raise HTTPException(409, "group was already decided by another request")
     db.add(MatchDecision(org_id=user.org_id, group_id=g.id, actor_id=user.id, action="reject",
                          reason=str(body.get("reason", "")), previous_status=prev, new_status="REJECTED"))
     append_audit(db, user.org_id, user.id, user.email, "match.rejected", "match_group", g.id,
                  reason=str(body.get("reason", "")))
+    if run:
+        recompute_run_totals(db, run)
     db.commit()
+    db.refresh(g)
     return {"id": g.id, "status": g.status}
 
 
@@ -928,13 +924,10 @@ class AdjustmentIn(BaseModel):
 @app.post("/api/v1/adjustments", status_code=201)
 def create_adjustment(body: AdjustmentIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     require_role(user, WRITE_ROLES)
-    try:
-        amt = Decimal(body.amount)
-    except (InvalidOperation, ValueError):
-        raise HTTPException(422, "amount must be a decimal string (never float)")
     cur = body.currency.upper()
     try:
-        amt = quantize_money(amt, cur)
+        # Exact validated amount against DB currency metadata — never rounded.
+        amt = validate_amount_for_currency(body.amount, cur, db=db)
     except FinancialError as e:
         raise HTTPException(422, str(e))
     if body.run_id:
@@ -959,7 +952,14 @@ def approve_adjustment(adj_id: str, body: dict, db: Session = Depends(get_db), u
     org = db.get(Organization, user.org_id)
     if org and org.require_separation_of_duties and a.created_by == user.id:
         raise HTTPException(403, "maker-checker: adjustment author cannot approve own adjustment")
-    a.status = "APPROVED"; a.approved_by = user.id; a.decided_at = datetime.now(timezone.utc)
+    res = db.execute(sa_update(Adjustment).where(
+        Adjustment.id == a.id, Adjustment.org_id == user.org_id,
+        Adjustment.status == "PENDING_APPROVAL")
+        .values(status="APPROVED", approved_by=user.id, decided_at=datetime.now(timezone.utc)))
+    if res.rowcount != 1:
+        db.rollback()
+        raise HTTPException(409, "adjustment was already decided by another request")
+    a.status = "APPROVED"
     db.add(Approval(org_id=user.org_id, entity_type="adjustment", entity_id=a.id, actor_id=user.id,
                     action="approve", reason=str(body.get("reason", ""))))
     append_audit(db, user.org_id, user.id, user.email, "adjustment.approved", "adjustment", a.id,
@@ -998,7 +998,14 @@ def finalize_run(run_id: str, body: dict, db: Session = Depends(get_db), user: U
         MatchGroup.run_id == r.id, MatchGroup.status == "SUGGESTED")).scalar()
     if suggested and not body.get("acknowledge_unconfirmed_suggestions"):
         raise HTTPException(422, f"{suggested} suggested matches unconfirmed; confirm/reject or acknowledge")
-    r.status = "FINALIZED"; r.finalized_by = user.id; r.finalized_at = datetime.now(timezone.utc)
+    res = db.execute(sa_update(ReconciliationRun).where(
+        ReconciliationRun.id == r.id, ReconciliationRun.org_id == user.org_id,
+        ReconciliationRun.status == "COMPLETED")
+        .values(status="FINALIZED", finalized_by=user.id, finalized_at=datetime.now(timezone.utc)))
+    if res.rowcount != 1:
+        db.rollback()
+        raise HTTPException(409, "run was already finalized or changed by another request")
+    r.status = "FINALIZED"
     db.add(Approval(org_id=user.org_id, entity_type="reconciliation_run", entity_id=r.id, actor_id=user.id,
                     action="finalize", reason=str(body.get("reason", ""))))
     append_audit(db, user.org_id, user.id, user.email, "run.finalized", "reconciliation_run", r.id,

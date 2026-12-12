@@ -5,8 +5,9 @@ import os, sys, tempfile, time, uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-_tmp = os.path.join(tempfile.mkdtemp(), "perf.db")
-os.environ["DATABASE_URL"] = f"sqlite:///{_tmp}"
+if not os.environ.get("DATABASE_URL"):
+    _tmp = os.path.join(tempfile.mkdtemp(), "perf.db")
+    os.environ["DATABASE_URL"] = f"sqlite:///{_tmp}"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 
 from app.database import Base, SessionLocal, engine  # noqa: E402

@@ -2,6 +2,7 @@ import hashlib, json, uuid
 from contextvars import ContextVar
 from datetime import timezone
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError, OperationalError
 from .models import AuditEvent
 
 # Set by HTTP middleware per request; append_audit picks it up so every audit
@@ -38,18 +39,37 @@ def append_audit(db, org_id, actor_id, actor_label, action, entity_type="", enti
             db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": f"match-audit-{org_id}"})
     except Exception:
         pass
-    last_seq = db.execute(select(func.max(AuditEvent.seq)).where(AuditEvent.org_id == org_id)).scalar() or 0
-    prev = db.execute(
-        select(AuditEvent.event_hash).where(AuditEvent.org_id == org_id).order_by(AuditEvent.seq.desc())
-    ).scalars().first() or "0" * 64
-    ev = AuditEvent(org_id=org_id, seq=int(last_seq) + 1, actor_id=actor_id,
-                    actor_label=actor_label or "system", action=action,
-                    entity_type=entity_type, entity_id=str(entity_id), reason=reason,
-                    correlation_id=correlation_id or str(uuid.uuid4()),
-                    prev_hash=prev, event_hash="", payload=payload)
-    # created_at default assigned at flush; compute hash after flush using stored ts
-    db.add(ev)
-    db.flush()
+    ev = None
+    prev = "0" * 64
+    # Retry on seq collisions (concurrent appends on SQLite / raced writers):
+    # UNIQUE(org_id, seq) in the DB is the ultimate guard; each retry recomputes.
+    for _attempt in range(5):
+        last_seq = db.execute(select(func.max(AuditEvent.seq)).where(AuditEvent.org_id == org_id)).scalar() or 0
+        prev = db.execute(
+            select(AuditEvent.event_hash).where(AuditEvent.org_id == org_id).order_by(AuditEvent.seq.desc())
+        ).scalars().first() or "0" * 64
+        ev = AuditEvent(org_id=org_id, seq=int(last_seq) + 1, actor_id=actor_id,
+                        actor_label=actor_label or "system", action=action,
+                        entity_type=entity_type, entity_id=str(entity_id), reason=reason,
+                        correlation_id=correlation_id or str(uuid.uuid4()),
+                        prev_hash=prev, event_hash="", payload=payload)
+        try:
+            with db.begin_nested():
+                db.add(ev)
+                db.flush()
+            break
+        except (IntegrityError, OperationalError):
+            import time as _time
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            db.expire_all()
+            ev = None
+            _time.sleep(0.05 * (_attempt + 1))
+            continue
+    if ev is None:
+        raise RuntimeError("could not append audit event after retries (seq contention)")
     ts = _canon_ts(ev.created_at)
     ev.event_hash = _hash(prev, org_id, ev.seq, ev.actor_label, action, entity_type,
                           str(entity_id), reason, payload, ts)

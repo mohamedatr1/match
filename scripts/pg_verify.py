@@ -26,6 +26,9 @@ def main():
         print("ALEMBIC FAILED"); srv.cleanup(); sys.exit(r.returncode)
     print("\n== pytest (real PostgreSQL) ==")
     r = subprocess.run([py, "-m", "pytest", "backend/tests", "-q"], cwd=ROOT, env=env)
+    if r.returncode == 0:
+        print("\n== perf probe 2000 pairs (real PostgreSQL) ==")
+        subprocess.run([py, "scripts/perf.py", "2000"], cwd=ROOT, env=env)
     srv.cleanup()
     print("\nPG VERIFY:", "PASSED" if r.returncode == 0 else f"FAILED (exit {r.returncode})")
     sys.exit(r.returncode)

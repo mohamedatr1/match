@@ -1,0 +1,178 @@
+"""Durable PostgreSQL-backed worker for reconciliation jobs.
+
+Run standalone:  python -m app.worker [--once] [--worker-id ID] [--poll-seconds N]
+Also importable for tests: claim_next_job(db, worker_id), process_next(worker_id).
+
+Semantics:
+- Jobs are rows in `jobs` (QUEUED -> CLAIMED -> COMPLETED | QUEUED(backoff) | DEAD).
+- Claiming is an atomic compare-and-swap UPDATE (status QUEUED -> CLAIMED) with a
+  lease; a heartbeat thread extends the lease while executing.
+- Expired CLAIMED leases are reclaimable (crash recovery).
+- Attempts increment on claim; failures reschedule with exponential backoff
+  until max_attempts, then DEAD (run marked FAILED).
+- Idempotent: a job whose run is already COMPLETED is marked COMPLETED without
+  re-executing — duplicate delivery never creates duplicate match groups.
+- Tenant concurrency: at most PER_ORG_CONCURRENCY claimed jobs per organization.
+"""
+from __future__ import annotations
+import argparse, logging, os, threading, time, uuid
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import case, func, select, update
+
+from .audit import append_audit
+from .database import SessionLocal
+from .engine import run_reconciliation
+from .models import Job, MatchGroup, NormalizedTransaction, ReconciliationRun, ReconciliationRule
+
+logger = logging.getLogger("match.worker")
+PER_ORG_CONCURRENCY = int(os.environ.get("WORKER_PER_ORG_CONCURRENCY", "2"))
+LEASE_SECONDS = int(os.environ.get("WORKER_LEASE_SECONDS", "120"))
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def claim_next_job(db, worker_id: str, lease_seconds: int = LEASE_SECONDS) -> Job | None:
+    now = _now()
+    # Crash recovery: reclaim expired leases back to QUEUED.
+    expired = db.execute(select(Job).where(Job.status == "CLAIMED",
+                                           Job.lease_expires_at.is_not(None),
+                                           Job.lease_expires_at < now)).scalars().all()
+    for j in expired:
+        db.execute(update(Job).where(Job.id == j.id, Job.status == "CLAIMED")
+                   .values(status="QUEUED", claimed_by=None, lease_expires_at=None))
+    db.commit()
+
+    candidates = db.execute(
+        select(Job).where(Job.status == "QUEUED",
+                          (Job.available_at.is_(None)) | (Job.available_at <= now))
+        .order_by(Job.created_at).limit(50)).scalars().all()
+    for cand in candidates:
+        claimed_count = db.execute(
+            select(func.count()).select_from(Job).where(
+                Job.org_id == cand.org_id, Job.status == "CLAIMED",
+                (Job.lease_expires_at.is_(None)) | (Job.lease_expires_at > now))).scalar()
+        if claimed_count >= PER_ORG_CONCURRENCY:
+            continue
+        res = db.execute(
+            update(Job).where(Job.id == cand.id, Job.status == "QUEUED")
+            .values(status="CLAIMED", claimed_by=worker_id,
+                    lease_expires_at=now + timedelta(seconds=lease_seconds),
+                    attempts=Job.attempts + 1, updated_at=now))
+        db.commit()
+        if res.rowcount == 1:
+            db.expire_all()
+            return db.get(Job, cand.id)
+    return None
+
+
+def _heartbeat(job_id: str, worker_id: str, stop: threading.Event, lease_seconds: int):
+    interval = max(5, lease_seconds // 4)
+    while not stop.wait(interval):
+        db = SessionLocal()
+        try:
+            db.execute(update(Job).where(Job.id == job_id, Job.claimed_by == worker_id)
+                       .values(lease_expires_at=_now() + timedelta(seconds=lease_seconds)))
+            db.commit()
+        except Exception:
+            db.rollback()
+        finally:
+            db.close()
+
+
+def _fail_job(db, job: Job, exc: Exception) -> None:
+    job.last_error = str(exc)[:2000]
+    job.claimed_by = None
+    job.lease_expires_at = None
+    job.updated_at = _now()
+    if job.attempts >= job.max_attempts:
+        job.status = "DEAD"
+        run = db.get(ReconciliationRun, job.run_id)
+        if run and run.status not in ("COMPLETED", "FINALIZED"):
+            run.status = "FAILED"
+            run.control_totals = {"error": f"worker exhausted retries: {exc}"}
+    else:
+        backoff = min(300, (2 ** job.attempts) * 15)
+        job.status = "QUEUED"
+        job.available_at = _now() + timedelta(seconds=backoff)
+    db.commit()
+    logger.error("job %s failed (attempt %s): %s", job.id, job.attempts, exc)
+
+
+def process_job(db, job: Job) -> None:
+    """Execute one claimed job inside the caller's session/transaction."""
+    run = db.get(ReconciliationRun, job.run_id)
+    if run is None:
+        raise RuntimeError(f"run {job.run_id} not found")
+    if run.status == "COMPLETED":
+        job.status = "COMPLETED"; job.completed_at = _now(); job.updated_at = _now()
+        db.commit()
+        return
+    if run.status == "FINALIZED":
+        job.status = "COMPLETED"; job.completed_at = _now(); job.updated_at = _now()
+        db.commit()
+        return
+    rule = db.get(ReconciliationRule, run.rule_id)
+    if rule is None:
+        raise RuntimeError(f"rule {run.rule_id} not found")
+    left = [t for t in (db.get(NormalizedTransaction, tid) for tid in (run.left_txn_ids or [])) if t]
+    right = [t for t in (db.get(NormalizedTransaction, tid) for tid in (run.right_txn_ids or [])) if t]
+    totals = run_reconciliation(db, run, left, right, rule.config or {})
+    run.status = "COMPLETED"
+    job.status = "COMPLETED"; job.completed_at = _now(); job.updated_at = _now()
+    job.claimed_by = None; job.lease_expires_at = None
+    append_audit(db, run.org_id, run.created_by, "worker", "run.completed", "reconciliation_run", run.id,
+                 payload={"control_totals": totals, "job_id": job.id, "attempt": job.attempts})
+    db.commit()
+
+
+def process_next(worker_id: str | None = None, lease_seconds: int = LEASE_SECONDS) -> bool:
+    worker_id = worker_id or f"worker-{uuid.uuid4().hex[:8]}"
+    db = SessionLocal()
+    try:
+        job = claim_next_job(db, worker_id, lease_seconds=lease_seconds)
+        if job is None:
+            return False
+        stop = threading.Event()
+        hb = threading.Thread(target=_heartbeat, args=(job.id, worker_id, stop, lease_seconds), daemon=True)
+        hb.start()
+        try:
+            process_job(db, job)
+        except Exception as e:
+            db.rollback()
+            db.expire_all()
+            fresh = db.get(Job, job.id)
+            if fresh:
+                _fail_job(db, fresh, e)
+        finally:
+            stop.set()
+        return True
+    finally:
+        db.close()
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Match durable worker")
+    ap.add_argument("--once", action="store_true", help="process at most one job and exit")
+    ap.add_argument("--worker-id", default=None)
+    ap.add_argument("--poll-seconds", type=float, default=2.0)
+    args = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    worker_id = args.worker_id or f"worker-{uuid.uuid4().hex[:8]}"
+    logger.info("worker %s starting (per-org concurrency=%s, lease=%ss)", worker_id, PER_ORG_CONCURRENCY, LEASE_SECONDS)
+    try:
+        while True:
+            did = process_next(worker_id)
+            if args.once:
+                logger.info("processed=%s", did)
+                break
+            if not did:
+                time.sleep(args.poll_seconds)
+    except KeyboardInterrupt:
+        logger.info("worker %s shutting down gracefully (current job, if any, finishes via heartbeat lease expiry/reclaim)", worker_id)
+
+
+if __name__ == "__main__":
+    main()

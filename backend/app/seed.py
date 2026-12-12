@@ -10,6 +10,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 def main():
+    if os.environ.get("ENVIRONMENT") == "production":
+        raise SystemExit("Refusing to seed demo credentials when ENVIRONMENT=production. "
+                         "Create the owner via POST /api/v1/auth/register instead.")
     from fastapi.testclient import TestClient
     from app.main import app
     with TestClient(app) as c:

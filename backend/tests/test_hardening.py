@@ -139,12 +139,18 @@ def test_async_run_completes(client, owner):
     r = client.post("/api/v1/runs", json={"rule_id": rule["id"], "left_batch_ids": [lb],
                                           "right_batch_ids": [rb], "async_mode": True}, headers=owner["headers"])
     assert r.status_code == 201 and r.json()["status"] == "RUNNING", r.text
+    assert r.json().get("job_id"), r.json()
     run_id = r.json()["id"]
+    # Durable job: a worker must claim/process it (no in-process magic).
+    import sys, os
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+    from app.worker import process_next
     status = None
     for _ in range(30):
         d = client.get(f"/api/v1/runs/{run_id}", headers=owner["headers"]).json()
         status = d["status"]
         if status in ("COMPLETED", "FAILED"):
             break
+        process_next(worker_id="hardening-test-worker")
     assert status == "COMPLETED", d
     assert d["control_totals"]["matched_left_count"] == 1

@@ -6,7 +6,7 @@ from collections import defaultdict
 from decimal import Decimal
 
 from sqlalchemy import select
-from .financial import quantize_money
+from .financial import load_currency_scales, quantize_money
 from .models import (ExceptionCase, MatchCandidate, MatchDecision, MatchGroup,
                      MatchGroupMember, NormalizedTransaction, ReconciliationRun)
 
@@ -66,8 +66,18 @@ def run_reconciliation(db, run: ReconciliationRun, left: list, right: list, rule
 
     left = sorted(left, key=lambda t: (t.external_reference, str(t.id)))
     right = sorted(right, key=lambda t: (t.external_reference, str(t.id)))
+    # Allocation during phase execution (prevents reuse in later phases) — this is
+    # NOT the accounting classification. Accounting categories are tracked below:
+    # confirmed (CONFIRMED groups), pending (SUGGESTED, reserved for review),
+    # ambiguous (AMBIGUOUS candidates, reserved but never counted as matched).
     matched_left: set[str] = set()
     matched_right: set[str] = set()
+    confirmed_left: set[str] = set()
+    confirmed_right: set[str] = set()
+    pending_left: set[str] = set()
+    pending_right: set[str] = set()
+    ambiguous_left: set[str] = set()
+    ambiguous_right: set[str] = set()
 
     def add_group(classification, status, currency, ltxns, rtxns, evidence, fee_total=Decimal(0)):
         g = MatchGroup(org_id=org_id, run_id=run.id, classification=classification,
@@ -76,12 +86,14 @@ def run_reconciliation(db, run: ReconciliationRun, left: list, right: list, rule
                        right_total=sum((t.signed_amount for t in rtxns), Decimal(0)),
                        fee_total=fee_total, evidence=evidence, rule_id=run.rule_id)
         db.add(g); db.flush()
+        cat_l = confirmed_left if status == "CONFIRMED" else pending_left if status == "SUGGESTED" else ambiguous_left
+        cat_r = confirmed_right if status == "CONFIRMED" else pending_right if status == "SUGGESTED" else ambiguous_right
         for t in ltxns:
             db.add(MatchGroupMember(org_id=org_id, run_id=run.id, group_id=g.id, transaction_id=t.id, side="left"))
-            matched_left.add(t.id)
+            matched_left.add(t.id); cat_l.add(t.id)
         for t in rtxns:
             db.add(MatchGroupMember(org_id=org_id, run_id=run.id, group_id=g.id, transaction_id=t.id, side="right"))
-            matched_right.add(t.id)
+            matched_right.add(t.id); cat_r.add(t.id)
         if status == "CONFIRMED" and classification == "EXACT_1_1":
             db.add(MatchDecision(org_id=org_id, group_id=g.id, actor_id=run.created_by,
                                  action="auto_confirm", reason="all mandatory exact conditions satisfied",
@@ -352,33 +364,99 @@ def run_reconciliation(db, run: ReconciliationRun, left: list, right: list, rule
                            "reason": "same reference in different currency; never matched by amount"})
 
     run.candidate_search_truncated = truncated
-    totals = _control_totals(left, right, matched_left, matched_right)
+    totals = _control_totals(left, right, confirmed_left, confirmed_right,
+                             pending_left, pending_right, ambiguous_left, ambiguous_right,
+                             load_currency_scales(db))
     totals["candidate_search_truncated"] = truncated
     run.control_totals = totals
     return totals
 
 
-def _control_totals(left, right, matched_left, matched_right) -> dict:
-    def agg(txns, matched):
-        by_cur = {}
-        fees = {}
-        for t in txns:
-            by_cur[t.currency] = by_cur.get(t.currency, Decimal(0)) + t.signed_amount
-            fees[t.currency] = fees.get(t.currency, Decimal(0)) + (t.fee_amount or Decimal(0))
-        return by_cur, fees
-    lb, lf = agg(left, matched_left)
-    rb, rf = agg(right, matched_right)
+def _partition(txns, confirmed, pending, ambiguous):
+    """Exactly-one-category assignment with precedence confirmed > pending >
+    ambiguous > unmatched. Ambiguous alternatives are distinct transactions
+    counted once each — never summed as consumed matches."""
+    parts = {"confirmed": [], "pending": [], "ambiguous": [], "unmatched": []}
+    for t in txns:
+        if t.id in confirmed:
+            parts["confirmed"].append(t)
+        elif t.id in pending:
+            parts["pending"].append(t)
+        elif t.id in ambiguous:
+            parts["ambiguous"].append(t)
+        else:
+            parts["unmatched"].append(t)
+    return parts
+
+
+def _amounts_by_currency(txns, scales):
+    out: dict[str, Decimal] = {}
+    for t in txns:
+        out[t.currency] = out.get(t.currency, Decimal(0)) + t.signed_amount
+    return {k: format(quantize_money(v, k, scales=scales), "f") for k, v in sorted(out.items())}
+
+
+def _fees_by_currency(txns, scales):
+    out: dict[str, Decimal] = {}
+    for t in txns:
+        out[t.currency] = out.get(t.currency, Decimal(0)) + (t.fee_amount or Decimal(0))
+    return {k: format(quantize_money(v, k, scales=scales), "f") for k, v in sorted(out.items())}
+
+
+def _control_totals(left, right, confirmed_left, confirmed_right, pending_left, pending_right,
+                    ambiguous_left, ambiguous_right, scales) -> dict:
+    lp = _partition(left, confirmed_left, pending_left, ambiguous_left)
+    rp = _partition(right, confirmed_right, pending_right, ambiguous_right)
+    lb = {t.currency: Decimal(0) for t in left}
+    for t in left:
+        lb[t.currency] += t.signed_amount
+    rb = {t.currency: Decimal(0) for t in right}
+    for t in right:
+        rb[t.currency] += t.signed_amount
     all_cur = sorted(set(lb) | set(rb))
-    residuals = {c: format(quantize_money(lb.get(c, Decimal(0)) - rb.get(c, Decimal(0)), c), "f") for c in all_cur}
-    return {
+    residuals = {c: format(quantize_money(lb.get(c, Decimal(0)) - rb.get(c, Decimal(0)), c, scales=scales), "f")
+                 for c in all_cur}
+    out = {
         "left_count": len(left), "right_count": len(right),
-        "matched_left_count": len(matched_left), "matched_right_count": len(matched_right),
-        "unmatched_left_count": len(left) - len(matched_left),
-        "unmatched_right_count": len(right) - len(matched_right),
-        "left_totals_by_currency": {k: format(quantize_money(v, k), "f") for k, v in lb.items()},
-        "right_totals_by_currency": {k: format(quantize_money(v, k), "f") for k, v in rb.items()},
-        "left_fees_by_currency": {k: format(quantize_money(v, k), "f") for k, v in lf.items()},
-        "right_fees_by_currency": {k: format(quantize_money(v, k), "f") for k, v in rf.items()},
+        # Back-compat keys — now CONFIRMED only (previously included suggested/ambiguous).
+        "matched_left_count": len(lp["confirmed"]), "matched_right_count": len(rp["confirmed"]),
+        "confirmed_left_count": len(lp["confirmed"]), "confirmed_right_count": len(rp["confirmed"]),
+        "pending_left_count": len(lp["pending"]), "pending_right_count": len(rp["pending"]),
+        "ambiguous_left_count": len(lp["ambiguous"]), "ambiguous_right_count": len(rp["ambiguous"]),
+        "unmatched_left_count": len(lp["unmatched"]), "unmatched_right_count": len(rp["unmatched"]),
+        "excluded_left_count": 0, "excluded_right_count": 0, "excluded_reasons": {},
+        "left_totals_by_currency": _amounts_by_currency(left, scales),
+        "right_totals_by_currency": _amounts_by_currency(right, scales),
+        "left_fees_by_currency": _fees_by_currency(left, scales),
+        "right_fees_by_currency": _fees_by_currency(right, scales),
         "residual_by_currency": residuals,
         "note": "residual = left_total - right_total per currency (exact Decimal); nothing auto-balanced",
     }
+    for side, parts in (("left", lp), ("right", rp)):
+        for cat in ("confirmed", "pending", "ambiguous", "unmatched"):
+            out[f"{cat}_{side}_amounts_by_currency"] = _amounts_by_currency(parts[cat], scales)
+            out[f"{cat}_{side}_fees_by_currency"] = _fees_by_currency(parts[cat], scales)
+    return out
+
+
+def recompute_run_totals(db, run: ReconciliationRun) -> dict:
+    """Recompute control totals from PERSISTED group statuses (after manual
+    confirm/reject). Engine-time totals are the execution snapshot; this keeps
+    persisted totals consistent with current human decisions."""
+    from .models import MatchGroupMember as _Member
+    left = [t for t in (db.get(NormalizedTransaction, tid) for tid in (run.left_txn_ids or [])) if t]
+    right = [t for t in (db.get(NormalizedTransaction, tid) for tid in (run.right_txn_ids or [])) if t]
+    groups = db.execute(select(MatchGroup).where(MatchGroup.run_id == run.id)).scalars().all()
+    conf_l, conf_r, pend_l, pend_r, amb_l, amb_r = set(), set(), set(), set(), set(), set()
+    for g in groups:
+        members = db.execute(select(_Member).where(_Member.group_id == g.id)).scalars().all()
+        for m in members:
+            tgt = {"CONFIRMED": (conf_l, conf_r), "SUGGESTED": (pend_l, pend_r),
+                   "AMBIGUOUS": (amb_l, amb_r)}.get(g.status)
+            if tgt:
+                (tgt[0] if m.side == "left" else tgt[1]).add(m.transaction_id)
+    totals = _control_totals(left, right, conf_l, conf_r, pend_l, pend_r, amb_l, amb_r,
+                             load_currency_scales(db))
+    totals["candidate_search_truncated"] = run.candidate_search_truncated
+    run.control_totals = totals
+    return totals

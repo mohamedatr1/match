@@ -340,6 +340,30 @@ class AuditEvent(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
+class Job(Base):
+    """Durable PostgreSQL-backed background job (reconciliation runs).
+    Claimed atomically by workers with leases; see app/worker.py."""
+    __tablename__ = "jobs"
+    __table_args__ = (
+        CheckConstraint("status IN ('QUEUED','CLAIMED','COMPLETED','FAILED','DEAD','CANCELLED')", name="ck_job_status"),
+        Index("ix_job_org_status", "org_id", "status"),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), nullable=False, index=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("reconciliation_runs.id"), nullable=False, index=True)
+    job_type: Mapped[str] = mapped_column(String(40), default="reconciliation_run", nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="QUEUED", nullable=False, index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    claimed_by: Mapped[str | None] = mapped_column(String(120))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    available_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class ExportRecord(Base):
     __tablename__ = "exports"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)

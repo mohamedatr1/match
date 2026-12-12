@@ -1,0 +1,77 @@
+# FINAL_RELEASE_REPORT.md — Match financial-correctness hardening release
+
+Date: 2026-12-12 · Baseline audit: `FINAL_AUDIT.md` · Supersedes verdicts in `ENGINEERING_REPORT.md` where they conflict.
+
+## Original findings → fixes implemented
+
+| # | Finding | Fix | Evidence |
+|---|---|---|---|
+| 1 | Engine counted SUGGESTED/AMBIGUOUS as matched (`add_group` → matched sets → totals) | Separate confirmed / pending-review / ambiguous / unmatched accounting with precedence partitioning; `matched_*_count` back-compat keys now confirmed-only; per-category counts+amounts+fees per currency/side; invariant confirmed+pending+ambiguous+unmatched+excluded = total (counts and amounts, asserted in tests) | `test_financial_integrity.py` ambiguous/suggested cases |
+| 2 | Fee import silently rounded (`0.005 USD` → `0.01`) | Fee path uses `validate_amount_for_currency` (exact representability, DB scales) | `test_fee_fractional_cent_rejected_not_rounded` (raw `0.005` preserved) |
+| 3 | Adjustments silently rounded | Same exact validation, DB metadata; 422 on fractional minor units | `test_adjustment_fractional_rejected` |
+| 4 | Manual decisions left run totals stale | `recompute_run_totals()` from persisted group statuses, invoked on confirm/reject | manual-resolution + reject-recompute tests verify persisted totals via API |
+| 5 | CONFIRMED groups could be rejected; racy decisions | Reject allowed only from SUGGESTED/AMBIGUOUS; confirm/reject/approve/finalize use atomic conditional UPDATE (compare-and-swap), 409 on race | conflict tests (confirm→reject 409, reject→confirm 409) |
+| 6 | No overflow bound | `validate_amount_for_currency` rejects >38 significant digits / ≥10^38 | precision matrix test |
+| 7 | Two currency sources of truth | DB `Currency` table is authoritative on all write paths (`load_currency_scales` threaded through import commit, staging, adjustments, engine totals); static dict demoted to seed/display fallback; startup inserts missing codes only; runs persist `currency_metadata_version` from DB | `test_db_is_currency_source_of_truth` (DB-only TST currency validates at scale 3) |
+| 8 | Missing target currencies | Added AED, SAR, QAR, DZD, MAD, EGP, TRY, CNY (2), TND (3) — ISO 4217 minor units, seed v1 (`financial.METADATA_PROVENANCE`) | precision matrix + backup verify currency checks |
+| 9 | Async runs lost on restart (BackgroundTasks) | Durable `jobs` table + standalone worker (`python -m app.worker`): atomic claim (CAS UPDATE), leases + heartbeat thread, expired-lease reclaim, attempts/backoff/dead-letter, per-org concurrency limit (2), idempotent execution (COMPLETED runs never re-execute; duplicate delivery creates no duplicate groups) | worker tests: execution, duplicate delivery, lease reclaim, restart pickup |
+| 10 | Audit seq races | PG per-org advisory lock + `UNIQUE(org_id, seq)` + savepoint retry loop (Integrity/Operational) | concurrent-append test: 4 threads × 3 events, chain verifies (12 events) |
+| 11 | Demo seed in production | Seed refuses when `ENVIRONMENT=production`; prod startup also fail-fasts on weak `MATCH_SECRET` | seed guard + secret validation test |
+| 12 | Backup never executed | `scripts/backup_restore_verify.py` (embedded PG): seed → pg_dump → fresh cluster restore → verify (below) | executed, exit 0 |
+
+## Financial invariants (asserted in tests)
+- Every transaction is in exactly one category per side; category amounts sum to side totals per currency.
+- Ambiguous alternatives are counted once each as AMBIGUOUS, never as confirmed amounts.
+- Suggested ≠ confirmed in totals until an authorized human decision recomputes them.
+- No float anywhere on financial paths; exact representability enforced for imports, fees, adjustments.
+- Reproducibility: identical inputs + rule version → identical control totals and group classifications (tested).
+
+## Currency verification
+ISO 4217 minor units, DB-authoritative, seeded v1: 0-decimal JPY/KRW/VND; 3-decimal BHD/JOD/KWD/OMR/TND; 2-decimal USD/EUR/GBP/CHF/CAD/AUD/NZD/INR/BRL/MXN/SGD/HKD/ZAR/PLN/SEK/NOK/DKK/CZK/HUF/ILS/AED/SAR/QAR/DZD/EGP/MAD/TRY/CNY. Unknown codes rejected explicitly. No silent precision changes: startup/migration only INSERT missing codes.
+
+## Reconciliation algorithm tests
+Exact 1:1 (auto-confirm only when unique + all conditions), fee-adjusted (suggested, explicit fee components in evidence), refund/reversal linkage, 1:N partial and N:1 aggregated (suggested, bounded subset-sum with truncation flag), unique-amount suggestion, ambiguous (never auto-confirmed), currency mismatch exceptions, date-tolerance (rule-version rerun changes outcome), duplicate candidates flagged not dropped. Direction enforced by signed-amount equality; type compatibility map unchanged.
+
+## Control-total verification
+New tests assert persisted totals (via GET run) after engine execution AND after manual confirm/reject, including the invariant helper (counts + per-currency amounts conserve).
+
+## Concurrency results
+Conflicting sequential decisions → 409 via conditional updates (confirm↔reject, adjustment approve, finalize). Audit concurrent appends (4 threads) → chain intact. **Not load-tested**: no parallel-HTTP soak; multi-instance races beyond CAS/advisory-lock design are PARTIALLY VERIFIED.
+
+## PostgreSQL results
+`scripts/pg_verify.py` (embedded PostgreSQL, no Docker): alembic from empty (0001→0003) + **58 passed**; perf probe 2,000 exact pairs = **9.4s on PostgreSQL** (engine time; SQLite 5k/20k numbers remain SQLite-only and are not capacity claims).
+
+## Backup and restore evidence
+`scripts/backup_restore_verify.py` executed clean (exit 0): seed dataset (11 transactions, 1 run) → `pg_dump` 71 KB in ~0.2–0.8s + storage snapshot → fresh cluster restore (~3–7s incl. migration check) → verify: login OK, run control totals **identical**, transaction count/totals identical, audit chain valid (11 events), currency metadata present (max version 1, USD/AED/DZD/KWD present), stored-file SHA-256 checksums identical (2 files). **RPO** = dump moment (no WAL archiving in this drill); **RTO** ≈ restore seconds at this dataset size — measure at production scale.
+
+## Security findings
+Prior pass plus: DB-authoritative currency validation, CAS approvals, durable-job tenant limits, seed production guard. Audit chain remains application-level tamper-evidence (documented limitation in AUDIT_DESIGN.md; no external anchoring implemented).
+
+## Performance results
+SQLite engine probe: 5k pairs 7.9s, 20k pairs 31.0s. PostgreSQL: 2k pairs 9.4s. Dominated by per-group ORM flushes. No production capacity claim; re-measure on target hardware/data.
+
+## Remaining limitations
+No MFA/SSO/password-reset email · single-node worker/throttling (external queue/Redis to scale out) · no WAL archiving/backup automation · no load/soak test · GitHub Actions runs not inspectable from authoring machine (private repo) · oversized modules (`main.py`, `App.tsx`) retained deliberately (risk-managed; new responsibilities live in `worker.py`, currency service in `financial.py`) · audit anchoring external not implemented.
+
+## Release decision
+**APPROVED for controlled production deployment (single-node, internal finance-team use)** with the caveats above.
+**NOT approved** for multi-instance scale-out or internet-facing sensitive-data deployment until SSO/MFA, external job queue, automated backups with WAL, and load testing are in place.
+
+| Gate (§18) | Verdict |
+|---|---|
+| Precision validated, never silently rounded | VERIFIED |
+| Single authoritative currency metadata + required currencies | VERIFIED |
+| Suggested/ambiguous excluded from confirmed totals | VERIFIED |
+| Every transaction accounted exactly once | VERIFIED |
+| No transaction consumed by conflicting groups (UNIQUE + CAS) | VERIFIED |
+| Reproducible runs | VERIFIED |
+| PostgreSQL transactions/migrations | VERIFIED |
+| Durable jobs recover after failure | VERIFIED (lease reclaim + restart pickup tests; single-node) |
+| Approvals under conflict | VERIFIED (CAS + conflict tests) |
+| Audit verification + tamper/deletion detection | VERIFIED |
+| CSV/XLSX security | VERIFIED |
+| Tenant isolation | VERIFIED |
+| PostgreSQL backup restoration (actual) | VERIFIED (embedded drill; automate + WAL next) |
+| Full integration/E2E (API + live HTTP + browser) | VERIFIED |
+| Load/concurrency limits documented | PARTIALLY VERIFIED (measured probes; no soak) |
+| No known critical/high defect | VERIFIED within tested scope; §13 residuals accepted/documented |

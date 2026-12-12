@@ -7,7 +7,8 @@ from decimal import Decimal
 from pathlib import Path
 
 from sqlalchemy import select
-from .financial import FinancialError, currency_scale, parse_decimal_text, quantize_money, CURRENCY_RE
+from .financial import (CURRENCY_RE, FinancialError, load_currency_scales,
+                        parse_decimal_text, validate_amount_for_currency)
 from .models import ImportBatch, ImportProfile, NormalizedTransaction, SourceRecord
 
 MAX_FILE_BYTES = int(os.environ.get("MAX_FILE_BYTES", str(10 * 1024 * 1024)))
@@ -168,7 +169,7 @@ def extract_rows(file_type: str, data: bytes) -> list[dict]:
         wb.close()
 
 
-def validate_and_normalize_preview(row: dict, cfg: dict):
+def validate_and_normalize_preview(row: dict, cfg: dict, scales: dict | None = None):
     """Returns (normalized_dict_or_None, errors list). Never mutates `row` evidence."""
     errors = []
     if row.get("_structural_error"):
@@ -196,29 +197,22 @@ def validate_and_normalize_preview(row: dict, cfg: dict):
     amount = None
     amount_text = get("amount")
     if amount_text is not None and str(amount_text).strip() != "":
+        # Exactness enforced against authoritative currency metadata (DB scales
+        # when callers pass them; seeded ISO fallback otherwise). No rounding.
         try:
-            v = parse_decimal_text(str(amount_text), decimal_sep=dec_sep, thousands_sep=thou_sep)
-            if currency in ("USD","EUR","GBP","JPY","BHD","CHF","CAD","AUD","NZD","KRW","VND","JOD","KWD","OMR","INR","BRL","MXN","SGD","HKD","ZAR","PLN","SEK","NOK","DKK","CZK","HUF","ILS"):
-                q = quantize_money(v, currency)
-                if q != v:
-                    errors.append(f"amount {v} not representable in {currency}; refusing silent rounding")
-                else:
-                    amount = q
-            else:
-                amount = v
-                if currency:
-                    errors.append(f"unknown currency {currency!r} (no metadata)")
+            amount = validate_amount_for_currency(
+                str(amount_text), currency, decimal_sep=dec_sep, thousands_sep=thou_sep, scales=scales)
         except FinancialError as e:
             errors.append(str(e))
     fee = None
     fee_raw = get("fee_amount")
     if fee_raw is not None and str(fee_raw).strip() != "":
         try:
-            fee = parse_decimal_text(str(fee_raw), decimal_sep=dec_sep, thousands_sep=thou_sep)
+            # Fees are evidence too: same exact-representability rule (0.005 USD rejected, never 0.01).
+            fee = validate_amount_for_currency(
+                str(fee_raw), currency, decimal_sep=dec_sep, thousands_sep=thou_sep, scales=scales)
             if fee < 0:
                 errors.append("fee_amount must be >= 0")
-            if currency:
-                fee = quantize_money(fee, currency)
         except FinancialError as e:
             errors.append(f"fee: {e}")
     txn_at = None
@@ -270,6 +264,7 @@ def commit_batch(db, batch: ImportBatch, actor_id: str) -> int:
     guarded by batch status caller-side + unique source_record_id."""
     profile = db.get(ImportProfile, batch.profile_id)
     cfg = profile.config if profile else {}
+    scales = load_currency_scales(db)  # authoritative DB metadata for this commit
     records = db.execute(select(SourceRecord).where(SourceRecord.batch_id == batch.id, SourceRecord.is_valid)).scalars().all()
     created = 0
     for rec in records:
@@ -278,7 +273,7 @@ def commit_batch(db, batch: ImportBatch, actor_id: str) -> int:
         if existing:
             continue
         norm, errs = validate_and_normalize_preview({**rec.raw, "_row_number": rec.row_number,
-                                                      **({k: v for k, v in rec.raw.items()})}, cfg)
+                                                      **({k: v for k, v in rec.raw.items()})}, cfg, scales=scales)
         # rec.raw keys are original headers; validate again (defense in depth)
         if norm is None:
             continue
