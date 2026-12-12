@@ -78,6 +78,9 @@ export default function App() {
     api.get("/api/v1/auth/me").then(setMe).catch(() => {});
     api.get("/api/v1/reports/overview").then((d) => setOpenExc(d.open_exceptions || 0)).catch(() => {});
   }, [authed]);
+  useEffect(() => {
+    if (me?.mfa_enrollment_required) setSection("settings");
+  }, [me]);
 
   const signOut = async () => {
     try { await api.post("/api/v1/auth/logout", {}); } catch { /* session may be Bearer-only */ }
@@ -659,12 +662,23 @@ function Settings({ fail, ok }: any) {
   const [users, setUsers] = useState<any[]>([]); const [email, setEmail] = useState(""); const [role, setRole] = useState("reviewer"); const [pw, setPw] = useState(""); const [me, setMe] = useState<any>(null);
   const [mfaSecret, setMfaSecret] = useState(""); const [mfaUri, setMfaUri] = useState("");
   const [mfaCode, setMfaCode] = useState(""); const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
+  const [orgMfa, setOrgMfa] = useState(false);
   const load = async () => { const u = await loadOrFail(fail, () => api.get("/api/v1/users")); if (u) setUsers(u);
-    const m = await loadOrFail(fail, () => api.get("/api/v1/auth/me")); if (m) setMe(m); };
+    const m = await loadOrFail(fail, () => api.get("/api/v1/auth/me")); if (m) setMe(m);
+    const o = await loadOrFail(fail, () => api.get("/api/v1/organization")); if (o) setOrgMfa(!!o.require_mfa); };
   useEffect(() => { load(); }, []); // eslint-disable-line
   return (<>
     <h1>Organization &amp; Users</h1>
     {me && <div className="card"><h2 style={{ marginTop: 0 }}>Signed in as</h2><p className="evidence">{me.email} · role {me.role} · org <span className="mono">{me.org_id}</span></p></div>}
+    <div className="card"><h2 style={{ marginTop: 0 }}>Organization policy</h2>
+      <div className="row">
+        <span>Require MFA for all users</span>
+        <button className="small" onClick={async () => { const r = await loadOrFail(fail, () => api.patch("/api/v1/organization", { require_mfa: !orgMfa })); if (r) { setOrgMfa(!!r.require_mfa); ok(r.require_mfa ? "MFA now required — unenrolled users get restricted enroll-only sessions." : "MFA requirement disabled."); } }}>
+          {orgMfa ? "Required: ON" : "Required: OFF"}
+        </button>
+      </div>
+      {me?.mfa_enrollment_required && <p className="small muted" style={{ marginTop: 8 }}>Your account must enroll in MFA below before other sections unlock.</p>}
+    </div>
     <div className="card"><h2 style={{ marginTop: 0 }}>Authenticator (MFA)</h2>
       {!mfaSecret && <button onClick={async () => { const r = await loadOrFail(fail, () => api.post("/api/v1/auth/mfa/setup", {})); if (r) { setMfaSecret(r.secret); setMfaUri(r.otpauth_uri); } }}>Start MFA setup</button>}
       {mfaSecret && (<>

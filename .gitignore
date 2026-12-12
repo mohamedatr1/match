@@ -8,4 +8,10 @@ frontend/dist/
 storage/
 .env
 backend/storage/
+audit-anchors.jsonl
+.wal-drill-*/
+.wal-manual/
+.pgprod*/
+backups/
 .tools/
+.pgprod*

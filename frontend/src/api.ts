@@ -48,6 +48,7 @@ async function req(path: string, init: RequestInit = {}): Promise<any> {
 export const api = {
   get: (p: string) => req(p),
   post: (p: string, body: any = {}) => req(p, { method: "POST", body: JSON.stringify(body) }),
+  patch: (p: string, body: any = {}) => req(p, { method: "PATCH", body: JSON.stringify(body) }),
   postForm: (p: string, form: FormData) => req(p, { method: "POST", body: form }),
 };
 export const fmtAmount = (v: any) => (v === null || v === undefined ? "—" : String(v));

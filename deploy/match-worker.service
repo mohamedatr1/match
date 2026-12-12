@@ -1,0 +1,16 @@
+[Unit]
+Description=Match durable reconciliation worker
+After=network.target postgresql.service redis.service
+Wants=postgresql.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/match/backend
+EnvironmentFile=-/opt/match/.env
+ExecStart=/opt/match/.venv/bin/python -m app.worker
+Restart=always
+RestartSec=5
+User=match
+
+[Install]
+WantedBy=multi-user.target

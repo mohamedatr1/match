@@ -130,6 +130,85 @@ def test_sso_full_flow_provisions_and_reuses_user(client, sso_env, owner):
     assert me2.json()["id"] == first_id
 
 
+def test_mfa_enrollment_policy(client, owner):
+    import sys, os
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+    from app.security import totp_code
+    email = f"enroll-{uuid.uuid4().hex[:8]}@test.local"
+    u = make_user(client, owner, email, "reviewer", password="enroll-pass-123")
+    try:
+        r = client.patch("/api/v1/organization", json={"require_mfa": True}, headers=owner["headers"])
+        assert r.status_code == 200 and r.json()["require_mfa"] is True, r.text
+        login = client.post("/api/v1/auth/login", json={"email": email, "password": "enroll-pass-123"})
+        assert login.status_code == 200 and login.json().get("mfa_enrollment_required") is True, login.text
+        enroll_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        # enroll-scoped token: me works and flags enrollment; data endpoints blocked
+        me = client.get("/api/v1/auth/me", headers=enroll_headers)
+        assert me.status_code == 200 and me.json()["mfa_enrollment_required"] is True, me.text
+        assert client.get("/api/v1/transactions", headers=enroll_headers).status_code == 403
+        # enroll via setup+confirm using the restricted token
+        setup = client.post("/api/v1/auth/mfa/setup", json={}, headers=enroll_headers)
+        assert setup.status_code == 200, setup.text
+        confirm = client.post("/api/v1/auth/mfa/confirm",
+                              json={"code": totp_code(setup.json()["secret"])}, headers=enroll_headers)
+        assert confirm.status_code == 200, confirm.text
+        # fresh login now goes through MFA gate to a full session
+        login2 = client.post("/api/v1/auth/login", json={"email": email, "password": "enroll-pass-123"})
+        assert login2.json().get("mfa_required") is True, login2.text
+        v = client.post("/api/v1/auth/mfa/verify",
+                        json={"mfa_token": login2.json()["mfa_token"], "code": totp_code(setup.json()["secret"])})
+        assert v.status_code == 200, v.text
+        full = {"Authorization": f"Bearer {v.json()['access_token']}"}
+        assert client.get("/api/v1/transactions", headers=full).status_code == 200
+    finally:
+        client.patch("/api/v1/organization", json={"require_mfa": False}, headers=owner["headers"])
+
+
+def test_password_reset_flow(client, owner):
+    email = f"reset-{uuid.uuid4().hex[:8]}@test.local"
+    make_user(client, owner, email, "reviewer", password="reset-pass-111")
+    req = client.post("/api/v1/auth/password-reset/request", json={"email": email})
+    assert req.status_code == 200 and req.json()["ok"] is True, req.text
+    token = req.json().get("reset_token")
+    assert token, req.text  # dev mode returns token for local testing; production uses email
+    assert client.post("/api/v1/auth/password-reset/confirm",
+                       json={"token": "wrong-token", "new_password": "reset-pass-222"}).status_code == 401
+    assert client.post("/api/v1/auth/password-reset/confirm",
+                       json={"token": token, "new_password": "reset-pass-222"}).status_code == 200
+    assert client.post("/api/v1/auth/login", json={"email": email, "password": "reset-pass-111"}).status_code == 401
+    assert client.post("/api/v1/auth/login", json={"email": email, "password": "reset-pass-222"}).status_code == 200
+    # token is single-use
+    assert client.post("/api/v1/auth/password-reset/confirm",
+                       json={"token": token, "new_password": "reset-pass-333"}).status_code == 401
+
+
+def test_audit_anchor_and_tamper_detection(client, owner):
+    r = client.post("/api/v1/audit/anchor", json={}, headers=owner["headers"])
+    assert r.status_code == 200, r.text
+    rec = r.json()
+    assert rec["seq"] >= 1 and rec["anchor_hash"]
+    lst = client.get("/api/v1/audit/anchors", headers=owner["headers"])
+    assert lst.status_code == 200, lst.text
+    mine = [a for a in lst.json()["anchors"] if a["anchor_hash"] == rec["anchor_hash"]]
+    assert mine and mine[0]["chain_valid"] is True and mine[0]["db_head_matches"] is True, lst.text
+    # tamper: delete the anchored DB event -> anchor head no longer matches DB,
+    # and the hash chain itself fails verification (sequence gap).
+    import sys, os
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+    from app.database import SessionLocal
+    from app.models import AuditEvent
+    from sqlalchemy import select
+    db = SessionLocal()
+    ev = db.execute(select(AuditEvent).where(AuditEvent.org_id == owner["org_id"],
+                                             AuditEvent.seq == rec["seq"])).scalars().first()
+    db.delete(ev)
+    db.commit(); db.close()
+    lst2 = client.get("/api/v1/audit/anchors", headers=owner["headers"]).json()
+    mine2 = [a for a in lst2["anchors"] if a["anchor_hash"] == rec["anchor_hash"]]
+    assert mine2 and mine2[0]["db_head_matches"] is False, lst2
+    assert client.get("/api/v1/audit/verify", headers=owner["headers"]).json()["ok"] is False
+
+
 def test_mfa_setup_login_recovery_and_disable(client, owner):
     import sys, os
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))

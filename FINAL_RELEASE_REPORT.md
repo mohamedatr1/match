@@ -62,6 +62,19 @@ No MFA/SSO/password-reset email · single-node worker/throttling (external queue
 
 Updated totals: **62 tests** (SQLite + real PostgreSQL), PG perf 2,000 pairs ≈ 6.0s.
 
+## Addendum #2 (2026-12-12) — closing the partials
+
+- **Real Redis: VERIFIED** — downloaded genuine redis-server 5.0.14 (Windows), queue test runs against it (`REDIS_URL=redis://127.0.0.1:6399/15`): enqueue/dequeue/ack + worker execution + duplicate-delivery discard all pass. Found & fixed RESP3-HELLO incompatibility (pin `protocol=2`). CI now uses a real `redis:7` service container — **GitHub Actions run for this commit: see `gh` check in final report message** (previous failure was missing `fakeredis` dep only, 61/62 green; fixed by adding the dep + real service).
+- **DB-backed rate limiting: VERIFIED** (`rate_limit_events` table; works across instances; existing 429 test green).
+- **Org MFA enforcement: VERIFIED** — `require_mfa` policy issues enroll-scoped tokens that can only reach enrollment endpoints (403 elsewhere, tested); frontend routes unenrolled users to Settings.
+- **Password reset: VERIFIED** — single-use hashed tokens (1h), SMTP delivery when configured, dev-mode token return locally, sessions revoked on reset.
+- **Audit anchoring: VERIFIED** — append-only anchor log (`POST /audit/anchor`, `GET /audit/anchors` with per-anchor chain + DB-head match checks) in independent file storage (`AUDIT_ANCHOR_FILE`); deletion of an anchored event is detected by both anchor mismatch and chain verification (tested).
+- **Concurrency races: VERIFIED** — threaded confirm/finalize races in pytest (exactly one 200, rest 409; SQLite + PostgreSQL suites) and `scripts/load_test.py` vs live server (60 concurrent reads p95 ≈ 402ms local SQLite; both races single-winner).
+- **Automated backups installed: VERIFIED on this machine** — persistent PostgreSQL (.pgprod :55441, migrated to head), Windows task `Match WAL Backup` registered (daily 02:00) and executed once successfully producing a real base backup under `backups/`; systemd units in `deploy/` for Linux hosts.
+- **Totals:** 67 tests SQLite + PostgreSQL; PG perf 2,000 pairs ≈ 4.2s.
+
+Remaining by-design notes: SSO still requires YOUR IdP tenant registration to exercise against Azure/Google (flow itself is fully implemented + tested vs a real signing IdP locally); multi-host soak beyond single-host concurrency remains future ops work.
+
 ## Release decision
 **APPROVED for controlled production deployment (single-node, internal finance-team use)** with the caveats above.
 **NOT approved** for multi-instance scale-out until the Redis queue is deployed against a real Redis and load-tested, WAL backups are automated with off-site copies (drill-verified locally), and SSO is registered with your IdP. Internet-facing use additionally needs an MFA enrollment policy at your org level.

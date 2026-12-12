@@ -3,7 +3,7 @@
 ## Implemented controls
 - Passwords: PBKDF2-HMAC-SHA256 (240k iterations, per-user salt), minimum length 10. Tokens: HMAC-signed, expiring, **versioned for revocation** (`token_version`; change-password and logout revoke all prior tokens/sessions). API keys stored only as SHA-256 hashes, shown once, revocable.
 - Browser sessions: HttpOnly `match_session` cookie (SameSite=Lax, Secure in production) + double-submit CSRF cookie/header on mutations. Bearer/API-key auth remains for programmatic clients.
-- Login throttling: 5 failures / 5 minutes per email → HTTP 429 (in-process, single-node; front with edge limiting at scale).
+- Login throttling: 5 failures / 5 minutes per email → HTTP 429, **DB-backed** (`rate_limit_events`, shared across instances).
 - Fail-fast config: with `ENVIRONMENT=production`, startup refuses a missing/short/default `MATCH_SECRET`.
 - HTTP hardening: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: same-origin`, restrictive CSP on app/API responses, `X-Request-ID` on every response (echoed or generated; propagated into audit correlation ids) with duration logging.
 - Audit concurrency: PostgreSQL per-org advisory lock around chain appends + `UNIQUE(org_id, seq)`.
@@ -23,5 +23,5 @@
 - Terminate TLS at a reverse proxy; set `MATCH_SECRET` to a long random value (`ENVIRONMENT=production` enforces this at startup); rotate DB credentials.
 - Audit chain is application-level tamper-evidence, not legal immutability (see AUDIT_DESIGN.md).
 - Original-file storage volume must be encrypted at rest and backed up (OPERATIONS.md).
-- Login throttling is in-process (single node). For multi-instance deployments, move it (and async run execution) to shared infra (Redis/queue) and add edge rate limiting/WAF.
-- MFA via email/password-reset flows not implemented (TOTP + recovery codes are); SSO needs your IdP tenant registration before first use (see addendum above).
+- Login throttling is DB-backed (multi-instance safe); still add edge rate limiting/WAF for internet-facing deployments.
+- Org-level MFA enforcement exists (`require_mfa` policy with enroll-scoped restricted tokens: unenrolled users can only reach enrollment endpoints until MFA is configured — tested). Password reset exists (token via email when `SMTP_HOST` configured; dev returns the token locally). SSO needs your IdP tenant registration before first use (see addendum above).

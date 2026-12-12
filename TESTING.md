@@ -2,8 +2,9 @@
 
 ## Run
 ```
-python -m pytest backend/tests -q     # 62 tests (SQLite)
-python scripts/pg_verify.py           # 62 tests on REAL PostgreSQL (embedded pgserver, no Docker) + alembic from empty + PG perf (2k pairs)
+python -m pytest backend/tests -q     # 67 tests (SQLite)
+python scripts/pg_verify.py           # 67 tests on REAL PostgreSQL (embedded pgserver, no Docker) + alembic from empty + PG perf (2k pairs)
+python scripts/load_test.py           # concurrent reads + confirm/finalize race invariants vs live server
 python scripts/wal_restore_verify.py  # PITR drill: base backup -> post-backup writes -> WAL archive -> crash -> replay -> verify
 python scripts/backup_restore_verify.py  # real pg_dump -> restore into clean cluster -> totals/audit/checksum verification
 npm run build --prefix frontend       # tsc + vite build
@@ -12,7 +13,7 @@ python scripts/e2e_live.py            # 25 LIVE HTTP checks vs running server on
 python scripts/perf.py 5000           # measured engine probe
 ```
 
-Verified 2026-12-12 on this machine (no Docker): pytest **62 passed on SQLite and 62 passed on real PostgreSQL** (`pg_verify.py`, incl. PG perf 2,000 pairs ≈ 6.0s); **backup→restore VERIFIED** (`backup_restore_verify.py`) and **WAL point-in-time recovery VERIFIED** (`wal_restore_verify.py`: base backup → post-backup seed → WAL switch/archive → immediate stop → restore → replay → 11 transactions recovered, exit 0); frontend build passes; **browser smoke ALL PASSED**; **live E2E 25/25 PASS**. Suites: financial-integrity (exactness, DB currencies, category conservation, reproducibility, durable jobs, concurrent audit) and SSO/MFA/queue (`test_sso_mfa.py`: full OIDC flow vs local fake IdP with real RS256/JWKS verification, TOTP + recovery-code lifecycle, Redis-transport worker execution via fakeredis). See `FINAL_RELEASE_REPORT.md`.
+Verified 2026-12-12 on this machine (no Docker): pytest **67 passed on SQLite and 67 passed on real PostgreSQL** (`pg_verify.py`, incl. PG perf 2,000 pairs ≈ 4.2s); **backup→restore VERIFIED**; **WAL PITR VERIFIED** (exit 0, 11 transactions recovered via replay); **real Redis VERIFIED** (redis-server 5.0.14 on :6399 — queue test with `REDIS_URL=redis://127.0.0.1:6399/15`; CI uses a real `redis:7` service); **load test PASSED** (60 concurrent reads p95 ≈ 402ms local SQLite; confirm/finalize races exactly-one-winner); frontend build passes; **browser smoke ALL PASSED**; **live E2E 25/25 PASS**. Suites: financial-integrity, hardening, SSO/MFA/queue (`test_sso_mfa.py` incl. enrollment policy, password reset, audit anchoring), concurrency (`test_concurrency.py`). See `FINAL_RELEASE_REPORT.md`.
 
 ## Coverage by area
 - **Financial arithmetic** (`test_financial.py`): exact Decimal sums, float rejection, locale separators (1.234,56 vs 1,234.56), currency scales (JPY 0, BHD 3), no-silent-rounding, accounting negatives, Hypothesis quantize property, currency-total formatting regression (`1241.5000000000` bug).
@@ -25,8 +26,9 @@ Verified 2026-12-12 on this machine (no Docker): pytest **62 passed on SQLite an
 ## Measured performance (this machine, local SQLite probe — not a capacity claim)
 - 5,000 exact pairs: **7.9s** engine time (was 62s before indexing the rival check)
 - 20,000 exact pairs: **31.0s**
-- PostgreSQL (embedded probe in `pg_verify.py`): 2,000 exact pairs ≈ **6.0s**
+- PostgreSQL (embedded probe in `pg_verify.py`): 2,000 exact pairs ≈ **4.2s**
+- Live load probe (`scripts/load_test.py`, local SQLite server): 60 concurrent reads, p50 ≈ 325ms / p95 ≈ 402ms — local dev numbers only, not production capacity.
 Remaining cost is dominated by per-group ORM flushes. Grouped/partial-heavy workloads are bounded by rule caps and flagged when truncated. Re-measure against your PostgreSQL before sizing production.
 
 ## Still not covered
-Load/concurrency soak testing and multi-instance behavior (rate limiting and the worker queue are single-node by design — see SECURITY.md). Backup→restore IS executed (`backup_restore_verify.py`); production still needs automated scheduled backups + WAL archiving.
+Long-duration soak testing and multi-host scale-out verification (rate limiting is DB-backed and workers claim atomically, so multi-instance is designed-for; a multi-host soak remains future work). Backups: scheduled task registered on this machine (`Match WAL Backup`, daily 02:00, executed successfully) + systemd units in `deploy/`; production still needs off-site copies.

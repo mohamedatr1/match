@@ -1,13 +1,13 @@
 from __future__ import annotations
 import hashlib, hmac, io, json, logging, os, re, secrets, time, uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from fastapi import (BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request,
                      Response, UploadFile, status)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, RedirectResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select, update as sa_update
+from sqlalchemy import delete as sa_delete, func, select, update as sa_update
 from sqlalchemy.orm import Session
 
 from .audit import append_audit, correlation_id_var, verify_chain
@@ -21,8 +21,8 @@ from .models import (Adjustment, ApiKey, Approval, AuditEvent, Comment, Currency
                      DataSource, ExceptionCase, ExportRecord, FinancialAccount,
                      ImportBatch, ImportProfile, Job, MatchCandidate, MatchDecision,
                      MatchGroup, MatchGroupMember, NormalizedTransaction,
-                     Organization, ReconciliationRule, ReconciliationRun,
-                     SourceRecord, User)
+                     Organization, PasswordResetToken, RateLimitEvent,
+                     ReconciliationRule, ReconciliationRun, SourceRecord, User)
 from .security import (TOKEN_TTL_SECONDS, create_token, decrypt_secret, encrypt_secret,
                        generate_recovery_codes, generate_totp_secret, hash_api_key,
                        hash_password, hash_recovery_code, make_mfa_token, new_api_key,
@@ -118,6 +118,16 @@ def _user_from_payload(payload: dict, db: Session) -> User:
 
 
 CSRF_EXEMPT_PATHS = {"/api/v1/auth/login", "/api/v1/auth/register"}
+ENROLL_ALLOWED_PATHS = {
+    "/api/v1/auth/me", "/api/v1/auth/logout", "/api/v1/auth/change-password",
+    "/api/v1/auth/sso/config", "/api/v1/auth/mfa/setup", "/api/v1/auth/mfa/confirm",
+    "/api/v1/auth/mfa/disable", "/api/v1/auth/mfa/verify",
+}
+
+
+def _enforce_enroll_scope(request: Request, scope: str | None) -> None:
+    if scope == "enroll" and request.url.path not in ENROLL_ALLOWED_PATHS:
+        raise HTTPException(403, "MFA enrollment required: complete authenticator setup in Settings first")
 
 
 def get_current_user(request: Request, db: Session = Depends(get_db)):
@@ -137,7 +147,9 @@ def get_current_user(request: Request, db: Session = Depends(get_db)):
         payload = verify_token(auth[7:])
         if payload:
             try:
-                return _user_from_payload(payload, db)
+                user = _user_from_payload(payload, db)
+                _enforce_enroll_scope(request, payload.get("scope"))
+                return user
             except HTTPException:
                 # Stale/revoked bearer (e.g. legacy localStorage token from before
                 # cookie auth): fall through to a same-user cookie session below.
@@ -157,6 +169,7 @@ def get_current_user(request: Request, db: Session = Depends(get_db)):
             expected = request.cookies.get("match_csrf", "")
             if not expected or not provided or not hmac.compare_digest(provided, expected):
                 raise HTTPException(403, "CSRF token missing or invalid")
+        _enforce_enroll_scope(request, payload.get("scope"))
         return user
     raise HTTPException(401, "missing credentials")
 
@@ -242,37 +255,56 @@ def register(body: RegisterIn, response: Response, db: Session = Depends(get_db)
     return {"access_token": token, "token_type": "bearer", "org_id": org.id, "user_id": user.id, "role": user.role}
 
 
-# In-process login throttling (single-node; put Redis/edge limiting in front at scale).
-_login_failures: dict[str, list[float]] = {}
+# DB-backed login throttling (shared across app instances; events pruned opportunistically).
 _LOGIN_WINDOW_SECONDS = 300
 _LOGIN_MAX_FAILURES = 5
 
 
-def _login_is_limited(key: str) -> bool:
-    now = time.time()
-    recent = [t for t in _login_failures.get(key, []) if now - t < _LOGIN_WINDOW_SECONDS]
-    _login_failures[key] = recent
-    return len(recent) >= _LOGIN_MAX_FAILURES
+def _login_key(email: str) -> str:
+    return hashlib.sha256(email.lower().encode()).hexdigest()
+
+
+def _login_is_limited(db, key: str) -> bool:
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=_LOGIN_WINDOW_SECONDS)
+    n = db.execute(select(func.count()).select_from(RateLimitEvent).where(
+        RateLimitEvent.key_hash == key, RateLimitEvent.created_at >= cutoff)).scalar()
+    return bool(n and n >= _LOGIN_MAX_FAILURES)
+
+
+def _record_login_failure(db, key: str) -> None:
+    db.add(RateLimitEvent(key_hash=key))
+    db.commit()
+
+
+def _issue_token(db, user: User):
+    """Full token, or enroll-scoped token when the org requires MFA and the
+    user has not enrolled yet. Returns (token, enrollment_required)."""
+    org = db.get(Organization, user.org_id)
+    if org is not None and getattr(org, "require_mfa", False) and not getattr(user, "totp_enabled", False):
+        return create_token(user.id, user.org_id, user.role, user.token_version, scope="enroll"), True
+    return create_token(user.id, user.org_id, user.role, user.token_version), False
 
 
 @app.post("/api/v1/auth/login")
 def login(body: LoginIn, response: Response, db: Session = Depends(get_db)):
-    key = body.email.lower()
-    if _login_is_limited(key):
+    key = _login_key(body.email)
+    if _login_is_limited(db, key):
         raise HTTPException(429, "too many failed login attempts; retry in a few minutes")
-    user = db.execute(select(User).where(User.email == key)).scalar_one_or_none()
+    user = db.execute(select(User).where(User.email == body.email.lower())).scalar_one_or_none()
     if not user or not verify_password(body.password, user.password_hash):
-        _login_failures.setdefault(key, []).append(time.time())
+        _record_login_failure(db, key)
         raise HTTPException(401, "invalid credentials")
     if not user.is_active:
         raise HTTPException(401, "user inactive")
-    _login_failures.pop(key, None)
+    db.execute(sa_delete(RateLimitEvent).where(RateLimitEvent.key_hash == key))
+    db.commit()
     if getattr(user, "totp_enabled", False):
         return {"mfa_required": True, "mfa_token": make_mfa_token(user.id)}
-    token = create_token(user.id, user.org_id, user.role, user.token_version)
+    token, enroll_required = _issue_token(db, user)
     _set_auth_cookies(response, token)
     return {"access_token": token, "token_type": "bearer",
-            "org_id": user.org_id, "user_id": user.id, "role": user.role}
+            "org_id": user.org_id, "user_id": user.id, "role": user.role,
+            "mfa_enrollment_required": enroll_required}
 
 
 class ChangePasswordIn(BaseModel):
@@ -538,7 +570,7 @@ def sso_callback(request: Request, code: str | None = None, state: str | None = 
     db.commit()
     if getattr(user, "totp_enabled", False):
         return RedirectResponse(f"/#mfa={make_mfa_token(user.id)}", status_code=302)
-    token = create_token(user.id, user.org_id, user.role, user.token_version)
+    token, _enroll = _issue_token(db, user)
     resp = RedirectResponse("/", status_code=302)
     _set_auth_cookies(resp, token)
     resp.delete_cookie("match_sso_state", path="/api/v1/auth/sso")
@@ -546,8 +578,113 @@ def sso_callback(request: Request, code: str | None = None, state: str | None = 
 
 
 @app.get("/api/v1/auth/me")
-def me(user: User = Depends(get_current_user)):
-    return {"id": user.id, "email": user.email, "role": user.role, "org_id": user.org_id}
+def me(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    org = db.get(Organization, user.org_id)
+    return {"id": user.id, "email": user.email, "role": user.role, "org_id": user.org_id,
+            "auth_provider": getattr(user, "auth_provider", "local"),
+            "mfa_enabled": bool(getattr(user, "totp_enabled", False)),
+            "mfa_enrollment_required": bool(org is not None and getattr(org, "require_mfa", False)
+                                            and not getattr(user, "totp_enabled", False))}
+
+
+@app.get("/api/v1/organization")
+def get_organization(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    org = db.get(Organization, user.org_id)
+    return {"id": org.id, "name": org.name, "require_mfa": bool(org.require_mfa),
+            "require_separation_of_duties": org.require_separation_of_duties,
+            "require_import_approval": org.require_import_approval}
+
+
+class OrgPatchIn(BaseModel):
+    require_mfa: bool | None = None
+    require_separation_of_duties: bool | None = None
+    require_import_approval: bool | None = None
+
+
+@app.patch("/api/v1/organization")
+def patch_organization(body: OrgPatchIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, ADMIN_ROLES)
+    org = db.get(Organization, user.org_id)
+    changes = {}
+    for field in ("require_mfa", "require_separation_of_duties", "require_import_approval"):
+        val = getattr(body, field)
+        if val is not None:
+            setattr(org, field, val)
+            changes[field] = val
+    append_audit(db, org.id, user.id, user.email, "org.settings_changed", "organization", org.id,
+                 payload={"changes": changes})
+    db.commit()
+    return {"id": org.id, "require_mfa": bool(org.require_mfa),
+            "require_separation_of_duties": org.require_separation_of_duties,
+            "require_import_approval": org.require_import_approval}
+
+
+class PasswordResetRequestIn(BaseModel):
+    email: str
+
+
+class PasswordResetConfirmIn(BaseModel):
+    token: str
+    new_password: str = Field(min_length=10, max_length=200)
+
+
+def _send_reset_email(email: str, token: str) -> None:
+    import smtplib
+    from email.message import EmailMessage
+    host = os.environ.get("SMTP_HOST", "")
+    if not host:
+        return
+    base = os.environ.get("APP_BASE_URL", "http://127.0.0.1:8011").rstrip("/")
+    msg = EmailMessage()
+    msg["Subject"] = "Match password reset"
+    msg["From"] = os.environ.get("SMTP_FROM", "match@localhost")
+    msg["To"] = email
+    msg.set_content(f"Reset your Match password (valid 1 hour): {base}/api/v1/auth/password-reset/confirm\n"
+                    f"Token: {token}\nIf you did not request this, ignore this email.")
+    with smtplib.SMTP(host, int(os.environ.get("SMTP_PORT", "25")), timeout=15) as s:
+        s.send_message(msg)
+
+
+@app.post("/api/v1/auth/password-reset/request")
+def password_reset_request(body: PasswordResetRequestIn, db: Session = Depends(get_db)):
+    user = db.execute(select(User).where(User.email == body.email.lower())).scalar_one_or_none()
+    out = {"ok": True}
+    if user and user.is_active:
+        token = secrets.token_urlsafe(32)
+        db.add(PasswordResetToken(user_id=user.id,
+                                  token_hash=hashlib.sha256(token.encode()).hexdigest(),
+                                  expires_at=datetime.now(timezone.utc) + timedelta(hours=1)))
+        append_audit(db, user.org_id, user.id, user.email, "auth.password_reset_requested", "user", user.id)
+        db.commit()
+        try:
+            _send_reset_email(user.email, token)
+        except Exception as e:
+            logger.warning("password reset email failed: %s", e)
+        if os.environ.get("ENVIRONMENT", "development") != "production":
+            out["reset_token"] = token  # dev/local convenience; production delivers via email only
+    return out
+
+
+@app.post("/api/v1/auth/password-reset/confirm")
+def password_reset_confirm(body: PasswordResetConfirmIn, db: Session = Depends(get_db)):
+    rec = db.execute(select(PasswordResetToken).where(
+        PasswordResetToken.token_hash == hashlib.sha256(body.token.encode()).hexdigest())).scalar_one_or_none()
+    if not rec:
+        raise HTTPException(401, "invalid or expired reset token")
+    expires = rec.expires_at
+    if expires is not None and expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)  # SQLite drivers return naive datetimes
+    if rec.used_at is not None or expires < datetime.now(timezone.utc):
+        raise HTTPException(401, "invalid or expired reset token")
+    user = db.get(User, rec.user_id)
+    if not user or not user.is_active:
+        raise HTTPException(401, "invalid or expired reset token")
+    user.password_hash = hash_password(body.new_password)
+    user.token_version = int(user.token_version or 1) + 1  # revoke all sessions
+    rec.used_at = datetime.now(timezone.utc)
+    append_audit(db, user.org_id, user.id, user.email, "auth.password_reset_completed", "user", user.id)
+    db.commit()
+    return {"ok": True}
 
 
 class UserIn(BaseModel):
@@ -1279,6 +1416,79 @@ def list_audit(db: Session = Depends(get_db), user: User = Depends(get_current_u
 @app.get("/api/v1/audit/verify")
 def verify_audit(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     return verify_chain(db, user.org_id)
+
+
+def _anchor_path():
+    from pathlib import Path as _P
+    return _P(os.environ.get("AUDIT_ANCHOR_FILE", "audit-anchors.jsonl"))
+
+
+def _anchor_lines():
+    p = _anchor_path()
+    if not p.exists():
+        return []
+    out = []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            out.append(json.loads(line))
+        except Exception:
+            out.append({"_corrupt": True})
+    return out
+
+
+@app.post("/api/v1/audit/anchor")
+def create_anchor(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, ADMIN_ROLES)
+    head = db.execute(select(AuditEvent).where(AuditEvent.org_id == user.org_id)
+                      .order_by(AuditEvent.seq.desc())).scalars().first()
+    seq = head.seq if head else 0
+    head_hash = head.event_hash if head else "0" * 64
+    lines = _anchor_lines()
+    prev = "0" * 64
+    for ln in reversed(lines):
+        if ln.get("anchor_hash"):
+            prev = ln["anchor_hash"]; break
+    ts = datetime.now(timezone.utc).isoformat()
+    anchor_hash = hashlib.sha256(f"{prev}|{user.org_id}|{seq}|{head_hash}|{ts}".encode()).hexdigest()
+    record = {"org_id": user.org_id, "seq": seq, "head_hash": head_hash,
+              "prev_anchor_hash": prev, "anchor_hash": anchor_hash, "anchored_at": ts}
+    p = _anchor_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record) + "\n")
+    append_audit(db, user.org_id, user.id, user.email, "audit.anchored", "audit", "",
+                 payload={"seq": seq, "anchor_hash": anchor_hash})
+    db.commit()
+    return record
+
+
+@app.get("/api/v1/audit/anchors")
+def list_anchors(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, ADMIN_ROLES | {"auditor"})
+    lines = _anchor_lines()
+    prev = "0" * 64
+    chain_valid = True
+    out = []
+    for ln in lines:
+        if ln.get("_corrupt"):
+            chain_valid = False
+            continue
+        expect = hashlib.sha256(
+            f"{ln.get('prev_anchor_hash')}|{ln.get('org_id')}|{ln.get('seq')}|{ln.get('head_hash')}|{ln.get('anchored_at')}".encode()
+        ).hexdigest()
+        valid = bool(ln.get("prev_anchor_hash") == prev and expect == ln.get("anchor_hash"))
+        chain_valid = chain_valid and valid
+        if ln.get("org_id") == user.org_id:
+            # also confirm the anchored head still matches the DB event at that seq
+            ev = db.execute(select(AuditEvent).where(AuditEvent.org_id == user.org_id,
+                                                    AuditEvent.seq == ln.get("seq"))).scalars().first()
+            db_matches = bool(ev and ev.event_hash == ln.get("head_hash")) if ln.get("seq") else ln.get("head_hash") == "0" * 64
+            out.append({**ln, "chain_valid": valid, "db_head_matches": db_matches})
+        prev = ln.get("anchor_hash") or prev
+    return {"anchors": out, "chain_valid": chain_valid}
 
 
 # ---------- reports & exports ----------

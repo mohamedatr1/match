@@ -42,9 +42,11 @@ def _unb64(s: str) -> bytes:
     return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
 
 
-def create_token(user_id: str, org_id: str, role: str, token_version: int = 1) -> str:
+def create_token(user_id: str, org_id: str, role: str, token_version: int = 1, scope: str | None = None) -> str:
     payload = {"sub": user_id, "org": org_id, "role": role, "ver": token_version,
                "exp": int(time.time()) + TOKEN_TTL_SECONDS}
+    if scope:
+        payload["scope"] = scope
     body = _b64(json.dumps(payload, separators=(",", ":")).encode())
     sig = _b64(hmac.new(SECRET.encode(), body.encode(), hashlib.sha256).digest())
     return f"{body}.{sig}"

@@ -1,0 +1,10 @@
+[Unit]
+Description=Match PostgreSQL base backup (WAL archiving)
+After=postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/match
+EnvironmentFile=-/opt/match/.env
+ExecStart=/opt/match/.venv/bin/python scripts/wal_backup.py backup --db-url postgresql://postgres@localhost:5432/match --backup-dir /var/backups/match --retain-days 7
+User=match
