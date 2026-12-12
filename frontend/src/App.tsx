@@ -103,7 +103,7 @@ export default function App() {
         <main className="main">
           {err && <div className="err" role="alert">{err}</div>}
           {msg && <div className="okbox" role="status">{msg}</div>}
-          {section === "overview" && <Overview fail={fail} goto={go} me={me} />}
+          {section === "overview" && <Overview fail={fail} goto={go} />}
           {section === "sources" && <Sources fail={fail} ok={setMsg} />}
           {section === "imports" && <Imports fail={fail} ok={setMsg} />}
           {section === "transactions" && <Transactions fail={fail} />}
@@ -173,101 +173,81 @@ function useLoad<T>(loader: () => Promise<T>, deps: any[] = []) {
 }
 const loadOrFail = async (fail: (e: any) => void, fn: () => Promise<any>) => { try { return await fn(); } catch (e) { fail(e); return null; } };
 
-function RunBars({ runs }: { runs: any[] }) {
-  const data = [...runs].reverse().slice(-8);
-  if (data.length === 0) return <p className="muted">No runs yet — charts appear after the first reconciliation.</p>;
-  const max = Math.max(1, ...data.map((r) => r.control_totals?.left_count || 0));
-  const W = 640, H = 190, base = 158, colW = W / data.length;
-  return (
-    <svg viewBox={`0 0 ${W} ${H}`} width="100%" height="190" role="img" aria-label="Matched vs unmatched per recent run">
-      <line x1="0" y1={base} x2={W} y2={base} stroke="#dfe5ea" />
-      {data.map((r, i) => {
-        const ct = r.control_totals || {};
-        const matched = ct.matched_left_count || 0, unmatched = ct.unmatched_left_count || 0;
-        const mh = (matched / max) * (base - 18), uh = (unmatched / max) * (base - 18);
-        const x = i * colW + colW * 0.22, bw = colW * 0.56;
-        const label = r.created_at
-          ? new Date(r.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric" })
-          : r.id.slice(0, 4);
-        return (
-          <g key={r.id}>
-            <title>{`Matched ${matched} · Unmatched ${unmatched}`}</title>
-            <rect x={x} y={base - mh} width={bw} height={mh} rx="5" fill="#009e7a" />
-            <rect x={x} y={base - mh - uh} width={bw} height={uh} rx="5" fill="#f0b429" />
-            <text x={x + bw / 2} y={H - 4} textAnchor="middle" fontSize="11" fill="#75808d">{label}</text>
-          </g>
-        );
-      })}
-    </svg>
-  );
-}
-
-function MatchedDonut({ runs }: { runs: any[] }) {
-  const ct = runs[0]?.control_totals || {};
-  const left = ct.left_count || 0, matched = ct.matched_left_count || 0;
-  const pct = left > 0 ? Math.round((matched / left) * 100) : 0;
-  const C = 2 * Math.PI * 34;
-  return (
-    <div className="donut-wrap">
-      <svg width="110" height="110" viewBox="0 0 84 84" role="img" aria-label={`${pct}% matched in latest run`}>
-        <circle cx="42" cy="42" r="34" fill="none" stroke="#e8edf0" strokeWidth="8" />
-        <circle cx="42" cy="42" r="34" fill="none" stroke="#009e7a" strokeWidth="8" strokeLinecap="round"
-          strokeDasharray={C} strokeDashoffset={C - (pct / 100) * C} transform="rotate(-90 42 42)" />
-        <text x="42" y="47" textAnchor="middle" fontSize="16" fontWeight="700" fill="#16202b">{pct}%</text>
-      </svg>
-      <div style={{ fontWeight: 600, marginTop: 4 }}>Match rate</div>
-      <div className="muted small">{matched}/{left} · latest run</div>
-    </div>
-  );
-}
-
-function Overview({ fail, goto, me }: any) {
+function Overview({ fail, goto }: any) {
   const { data, loading } = useLoad<any>(async () => api.get("/api/v1/reports/overview"));
   useEffect(() => { if (!data && !loading) loadOrFail(fail, async () => api.get("/api/v1/reports/overview")); }, []); // eslint-disable-line
-  if (!data) return <><h1>Overview</h1><p className="sub">Loading…</p></>;
+  if (!data) return <p className="muted">Loading…</p>;
   const totals = data.totals_by_currency || {};
-  const name = (me?.email || "").split("@")[0];
-  const currencyList = Object.keys(totals).join(" · ") || "—";
+  const runs = data.recent_runs || [];
+  const fmtDate = (iso: string | null) =>
+    iso ? new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : "—";
+  const kpis = [
+    { label: "Transactions", value: data.total_transactions, icon: ArrowRightLeft, target: "transactions" as Section },
+    { label: "Import batches", value: data.import_batches, icon: FileUp, target: "imports" as Section },
+    { label: "Open exceptions", value: data.open_exceptions, icon: TriangleAlert, target: "exceptions" as Section },
+    { label: "Suggested matches", value: data.pending_suggested_matches, icon: Scale, target: "runs" as Section },
+    { label: "Pending adjustments", value: data.pending_adjustments, icon: BadgeCheck, target: "approvals" as Section },
+  ];
+  const queue = [
+    { label: "Exceptions", count: data.open_exceptions, target: "exceptions" as Section },
+    { label: "Suggested matches", count: data.pending_suggested_matches, target: "runs" as Section },
+    { label: "Adjustments awaiting approval", count: data.pending_adjustments, target: "approvals" as Section },
+  ];
+  const allClear = queue.every((q) => !q.count);
   return (<>
-    <section className="hero">
-      <h1>{name ? `Welcome back, ${name}` : "Overview"}</h1>
-      <p>{data.open_exceptions} open exceptions · {data.pending_suggested_matches} awaiting review · {data.total_transactions} transactions · {currencyList}</p>
-      <button className="hero-cta" onClick={() => goto("runs")}>Reconciliation runs</button>
-      <svg className="wave" viewBox="0 0 1440 60" preserveAspectRatio="none" aria-hidden="true">
-        <path d="M0,40 C240,10 480,55 720,30 C960,5 1200,50 1440,25 L1440,60 L0,60 Z" fill="#ffffff" />
-      </svg>
-    </section>
     <div className="metrics">
-      <div className="card metric"><div className="label">Transactions</div><div className="value">{data.total_transactions}</div></div>
-      <div className="card metric"><div className="label">Import batches</div><div className="value">{data.import_batches}</div></div>
-      <div className="card metric"><div className="label">Open exceptions</div><div className="value">{data.open_exceptions}</div></div>
-      <div className="card metric"><div className="label">Suggested matches</div><div className="value">{data.pending_suggested_matches}</div></div>
-      <div className="card metric"><div className="label">Pending adjustments</div><div className="value">{data.pending_adjustments}</div></div>
+      {kpis.map((k) => {
+        const KpiIcon = k.icon;
+        return (
+          <button key={k.label} className="card metric kpi" onClick={() => goto(k.target)}>
+            <span className="kpi-top"><span className="label">{k.label}</span><span className="kpi-icon"><KpiIcon size={15} strokeWidth={1.8} /></span></span>
+            <span className="value">{k.value}</span>
+          </button>
+        );
+      })}
     </div>
-    <div className="charts">
-      <div className="card"><div className="row" style={{ justifyContent: "space-between" }}>
-          <h2 style={{ margin: 0 }}>Reconciliation runs</h2>
-          <span className="legend" style={{ marginTop: 0 }}>
-            <span><span className="sw" style={{ background: "#009e7a" }} />Matched</span>
-            <span><span className="sw" style={{ background: "#f0b429" }} />Unmatched</span>
-          </span>
-        </div>
-        <RunBars runs={data.recent_runs || []} />
+    <div className="overview-grid">
+      <div className="card">
+        <div className="card-head"><h2>Recent runs</h2>
+          <button className="small ghost" onClick={() => goto("runs")}>View all</button></div>
+        {runs.length === 0 ? <p className="muted">No runs yet.</p> : (
+          <table>
+            <thead><tr><th>Date</th><th>Status</th><th className="num">Matched</th><th className="num">Residual</th></tr></thead>
+            <tbody>
+              {runs.map((r: any) => (
+                <tr key={r.id} title={r.id}>
+                  <td>{fmtDate(r.created_at)}</td>
+                  <td><span className={pillClass(r.status)}>{r.status}</span></td>
+                  <td className="num">{r.matched_left_count ?? "—"}/{r.left_count ?? "—"}</td>
+                  <td className="num evidence">{fmtEv(r.control_totals?.residual_by_currency)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
       </div>
-      <div className="card"><MatchedDonut runs={data.recent_runs || []} /></div>
-    </div>
-    <div className="card"><h2 style={{ marginTop: 0 }}>Totals by currency</h2>
-      {Object.keys(totals).length === 0 ? <p className="muted">No committed transactions yet. Import and commit a batch to see totals.</p> :
-        <table><thead><tr><th>Currency</th><th className="num">Signed total</th></tr></thead>
-          <tbody>{Object.entries(totals).map(([c, v]: any) => <tr key={c}><td>{c}</td><td className="num">{v}</td></tr>)}</tbody></table>}
-    </div>
-    <div className="card"><h2 style={{ marginTop: 0 }}>Recent reconciliation runs</h2>
-      {(data.recent_runs || []).length === 0 ? <p className="muted">No runs yet.</p> :
-        <table><thead><tr><th>Run</th><th>Status</th><th>Residual by currency</th></tr></thead>
-          <tbody>{data.recent_runs.map((r: any) => <tr key={r.id}><td className="mono">{r.id.slice(0, 8)}…</td>
-            <td><span className={pillClass(r.status)}>{r.status}</span></td>
-            <td className="evidence">{fmtEv(r.control_totals?.residual_by_currency)}</td></tr>)}</tbody></table>}
-      <p style={{ marginTop: 12 }}><button onClick={() => goto("runs")}>Open reconciliation runs</button></p>
+      <div>
+        <div className="card">
+          <h2 style={{ marginTop: 0 }}>Needs attention</h2>
+          {allClear ? <p className="muted">All clear.</p> : queue.map((q) => (
+            <button key={q.label} className="queue-row" onClick={() => goto(q.target)}>
+              <span>{q.label}</span>
+              <span className="queue-count">{q.count}</span>
+            </button>
+          ))}
+        </div>
+        <div className="card">
+          <h2 style={{ marginTop: 0 }}>Balances by currency</h2>
+          {Object.keys(totals).length === 0 ? <p className="muted">No transactions yet.</p> : (
+            <table>
+              <thead><tr><th>Currency</th><th className="num">Signed total</th></tr></thead>
+              <tbody>{Object.entries(totals).map(([c, v]: any) => (
+                <tr key={c}><td>{c}</td><td className="num">{v}</td></tr>
+              ))}</tbody>
+            </table>
+          )}
+        </div>
+      </div>
     </div>
   </>);
 }
