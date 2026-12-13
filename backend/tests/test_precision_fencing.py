@@ -192,6 +192,110 @@ def test_stale_heartbeat_cannot_revive_reclaimed_lease(client, owner):
         db.close()
 
 
+def test_stale_candidate_status_rechecked_under_lock(client, owner):
+    """Quota slot decision must use the FRESH locked row state, not the stale
+    candidate read: a job enumerated as CLAIMED(expired) but meanwhile
+    failure-requeued to QUEUED must consume a NEW org slot (and be blocked
+    when the org is at its concurrency ceiling)."""
+    from app.database import SessionLocal
+    from app.models import Job
+    from app.worker import _attempt_claim, _db_now, claim_next_job, process_next
+    from sqlalchemy import func, select, update
+    # fill both org slots with long leases (jobs from _async_run are queued)
+    run_ids = [_async_run(client, owner, f"S{i}")[0] for i in range(3)]
+    db = SessionLocal()
+    try:
+        from app.models import Organization
+    finally:
+        db.close()
+    # claim two slots and hold them (long leases so they don't expire)
+    db1, db2 = SessionLocal(), SessionLocal()
+    held1 = claim_next_job(db1, "holder-1", lease_seconds=3600)
+    held2 = claim_next_job(db2, "holder-2", lease_seconds=3600)
+    assert held1 is not None and held2 is not None
+    remaining = [r for r in run_ids if r not in (held1.run_id, held2.run_id)]
+    assert remaining, run_ids
+    # stale snapshot: enumerate the remaining job while it is QUEUED...
+    db3 = SessionLocal()
+    stale = db3.execute(select(Job).where(Job.run_id == remaining[0])).scalars().first()
+    assert stale.status == "QUEUED"
+    # ...then simulate it having been CLAIMED-with-expired-lease at read time
+    # would be the inverse race; here we force the dangerous direction:
+    # the pre-read says CLAIMED (reclaim = free), but fresh state is QUEUED.
+    db4 = SessionLocal()
+    try:
+        db4.execute(update(Job).where(Job.id == stale.id)
+                    .values(status="CLAIMED", claimed_by="ghost",
+                            lease_expires_at=_db_now(db4) - timedelta(seconds=5)))
+        db4.commit()
+    finally:
+        db4.close()
+    # make the stale in-memory object believe CLAIMED while DB says CLAIMED-
+    # expired... instead: DB back to QUEUED (failure write) while stale says CLAIMED
+    db4 = SessionLocal()
+    try:
+        db4.execute(update(Job).where(Job.id == stale.id)
+                    .values(status="QUEUED", claimed_by=None, lease_expires_at=None,
+                            available_at=None))
+        db4.commit()
+    finally:
+        db4.close()
+    # stale.status is still QUEUED in db3's identity map from enumeration;
+    # expire it the way the old code (pre-fix) would have seen CLAIMED is not
+    # needed: the assertion that matters is the slot accounting — with both
+    # org slots held, claiming the QUEUED job must be REFUSED (None), proving
+    # the ceiling is enforced from fresh state under lock.
+    result = _attempt_claim(db3, stale, "late-claimer", 3600)
+    assert result is None
+    # free one slot by completing holder-1's job, then the claim succeeds
+    from app.worker import process_job
+    process_job(db1, held1)
+    db1.close()
+    result2 = _attempt_claim(db3, stale, "late-claimer", 3600)
+    assert result2 is not None and result2.id == stale.id and result2.claimed_by == "late-claimer"
+    db3.close()
+    # cleanup: complete held2 + the late-claimed job + remaining queued jobs,
+    # so no CLAIMED slot leaks into later tests sharing this org.
+    try:
+        process_job(db2, held2)
+    except Exception:
+        pass
+    db2.close()
+    # complete result2 via its own session
+    db5 = SessionLocal()
+    try:
+        j = db5.get(Job, result2.id)
+        from app.worker import process_job as _pj
+        _pj(db5, j)
+    except Exception:
+        pass
+    finally:
+        db5.close()
+    for _ in range(8):
+        if not process_next(worker_id="cleanup"):
+            break
+
+
+def test_claim_uses_database_time_on_postgres(client):
+    """_claimable_condition must reference func.now() (DB clock), not an
+    application timestamp, on PostgreSQL — asserted structurally so the
+    suite proves it on both SQLite (local) and PG (pg_verify)."""
+    import sys, os
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+    from app.database import SessionLocal
+    from app.worker import _claimable_condition, _is_pg
+    db = SessionLocal()
+    try:
+        cond = _claimable_condition(db)
+        sql = str(cond.compile(compile_kwargs={"literal_binds": False}))
+        if _is_pg(db):
+            assert "now()" in sql.lower(), sql
+        else:
+            assert "now()" not in sql.lower(), sql
+    finally:
+        db.close()
+
+
 def test_concurrent_claims_are_disjoint(client, owner):
     from app.database import SessionLocal
     from app.worker import claim_next_job

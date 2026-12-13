@@ -64,65 +64,83 @@ def claim_next_job(db, worker_id: str, lease_seconds: int = LEASE_SECONDS) -> Jo
     return None
 
 
-def _claimable_condition(now, is_pg):
+def _is_pg(db) -> bool:
+    return db is not None and db.bind is not None and db.bind.dialect.name == "postgresql"
+
+
+def _time_expr(db):
+    """Authoritative current-time expression for lease/scheduling decisions.
+
+    PostgreSQL: the DATABASE clock (`func.now()`), so multi-host workers never
+    depend on skewed application clocks. SQLite (dev): naive app UTC, which is
+    also what its stored naive timestamps compare against."""
+    if _is_pg(db):
+        return func.now()
+    return _db_now(db)
+
+
+def _claimable_condition(db):
+    """Eligibility predicate, evaluated by the DATABASE at UPDATE time:
+    QUEUED with available_at arrived (or NULL), or CLAIMED with a genuinely
+    expired lease — all compared against database time on PostgreSQL."""
     from sqlalchemy import or_, and_
-    expired_cond = (Job.lease_expires_at < func.now()) if is_pg else (Job.lease_expires_at < now)
+    t = _time_expr(db)
     return or_(
-        and_(Job.status == "QUEUED", (Job.available_at.is_(None)) | (Job.available_at <= now)),
-        and_(Job.status == "CLAIMED", Job.lease_expires_at.is_not(None), expired_cond),
+        and_(Job.status == "QUEUED", (Job.available_at.is_(None)) | (Job.available_at <= t)),
+        and_(Job.status == "CLAIMED", Job.lease_expires_at.is_not(None), Job.lease_expires_at < t),
     )
 
 
 def _attempt_claim(db, cand: Job, worker_id: str, lease_seconds: int) -> Job | None:
     """THE authoritative claim operation (both DB polling and Redis paths).
 
-    Serializes per-organization claims (PostgreSQL: FOR UPDATE lock on the
-    organizations row; SQLite: writer serialization), enforces the org
-    concurrency ceiling inside that serialization, then CAS-updates the job
-    with eligibility re-checked in the UPDATE itself (available_at arrived,
-    status QUEUED or genuinely-expired CLAIMED) and increments the fencing
-    generation. The candidate pre-read is used only for org/id — never for
-    eligibility decisions."""
+    Serializes per-organization claims (PostgreSQL: FOR UPDATE on the
+    organizations row, then FOR UPDATE on the job row; SQLite: writer
+    serialization + refresh), then decides reclaim-vs-new-slot and enforces
+    the org concurrency ceiling from the FRESH locked row state — never from
+    the possibly-stale candidate pre-read, whose status may have changed
+    (e.g. CLAIMED→QUEUED by a failure write) between enumeration and lock
+    acquisition. Eligibility is finally re-checked inside the CAS UPDATE
+    itself, and every successful claim increments the fencing generation."""
     from .models import Organization
-    now = _db_now(db)
-    is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
+    job_id = cand.id
+    is_pg = _is_pg(db)
     if is_pg:
         db.execute(select(Organization.id).where(Organization.id == cand.org_id).with_for_update())
-    if cand.status != "CLAIMED":  # expired-lease reclaim does not consume a new slot
+        fresh = db.execute(select(Job).where(Job.id == job_id).with_for_update()).scalar_one_or_none()
+    else:
+        db.expire_all()
+        fresh = db.get(Job, job_id)
+    if fresh is None:
+        db.rollback()
+        return None
+    t = _time_expr(db)
+    if fresh.status != "CLAIMED":  # expired-lease reclaim does not consume a new slot
         claimed_count = db.execute(
             select(func.count()).select_from(Job).where(
-                Job.org_id == cand.org_id, Job.status == "CLAIMED",
-                (Job.lease_expires_at.is_(None)) | (Job.lease_expires_at > now))).scalar()
+                Job.org_id == fresh.org_id, Job.status == "CLAIMED",
+                (Job.lease_expires_at.is_(None)) | (Job.lease_expires_at > t))).scalar()
         if claimed_count >= PER_ORG_CONCURRENCY:
             db.rollback()
             return None
     res = db.execute(
-        update(Job).where(Job.id == cand.id, _claimable_condition(now, is_pg))
+        update(Job).where(Job.id == job_id, _claimable_condition(db))
         .values(status="CLAIMED", claimed_by=worker_id,
-                lease_expires_at=now + timedelta(seconds=lease_seconds),
+                lease_expires_at=t + timedelta(seconds=lease_seconds),
                 attempts=Job.attempts + 1,
                 fencing_generation=Job.fencing_generation + 1,
-                last_heartbeat_at=now, updated_at=now))
+                last_heartbeat_at=t, updated_at=t))
+    if res.rowcount != 1:
+        db.rollback()
+        return None
     db.commit()
-    if res.rowcount == 1:
-        db.expire_all()
-        return db.get(Job, cand.id)
-    return None
+    db.expire_all()
+    return db.get(Job, job_id)
 
 
 def _claim_next_job_once(db, worker_id: str, lease_seconds: int = LEASE_SECONDS) -> Job | None:
-    now = _db_now(db)
-    is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
-    if is_pg:
-        expired_cond = Job.lease_expires_at < func.now()
-    else:
-        expired_cond = Job.lease_expires_at < now
-    from sqlalchemy import or_, and_
-    claimable = or_(
-        and_(Job.status == "QUEUED", (Job.available_at.is_(None)) | (Job.available_at <= now)),
-        and_(Job.status == "CLAIMED", Job.lease_expires_at.is_not(None), expired_cond),
-    )
-    candidates = db.execute(select(Job).where(claimable).order_by(Job.created_at).limit(50)).scalars().all()
+    candidates = db.execute(
+        select(Job).where(_claimable_condition(db)).order_by(Job.created_at).limit(50)).scalars().all()
     for cand in candidates:
         job = _attempt_claim(db, cand, worker_id, lease_seconds)
         if job is not None:
@@ -137,11 +155,12 @@ def _heartbeat(job_id: str, worker_id: str, generation: int, stop: threading.Eve
     while not stop.wait(interval):
         db = SessionLocal()
         try:
+            t = _time_expr(db)
             res = db.execute(update(Job).where(Job.id == job_id, Job.claimed_by == worker_id,
                                                Job.fencing_generation == generation,
                                                Job.status == "CLAIMED")
-                             .values(lease_expires_at=_db_now(db) + timedelta(seconds=lease_seconds),
-                                     last_heartbeat_at=_db_now(db)))
+                             .values(lease_expires_at=t + timedelta(seconds=lease_seconds),
+                                     last_heartbeat_at=t))
             db.commit()
             if res.rowcount != 1 and lost is not None:
                 lost.set()  # fenced out: a stale heartbeat must never revive this generation
@@ -157,15 +176,15 @@ def _fail_job(db, job_id: str, generation: int, worker_id: str, exc: Exception) 
     job = db.get(Job, job_id)
     if job is None:
         return False
-    now = _now()
+    t = _time_expr(db)  # database time on PostgreSQL; app UTC on SQLite
     if job.attempts >= job.max_attempts:
         values = {"status": "DEAD", "last_error": str(exc)[:2000], "claimed_by": None,
-                  "lease_expires_at": None, "updated_at": now}
+                  "lease_expires_at": None, "updated_at": t}
     else:
         backoff = min(300, (2 ** job.attempts) * 15)
         values = {"status": "QUEUED", "last_error": str(exc)[:2000], "claimed_by": None,
-                  "lease_expires_at": None, "available_at": now + timedelta(seconds=backoff),
-                  "updated_at": now}
+                  "lease_expires_at": None, "available_at": t + timedelta(seconds=backoff),
+                  "updated_at": t}
     res = db.execute(update(Job).where(Job.id == job_id, Job.fencing_generation == generation,
                                        Job.claimed_by == worker_id, Job.status == "CLAIMED")
                      .values(**values))
@@ -191,7 +210,7 @@ def _complete_job_cas(db, job: Job) -> None:
                                        Job.fencing_generation == job.fencing_generation,
                                        Job.claimed_by == job.claimed_by,
                                        Job.status == "CLAIMED")
-                     .values(status="COMPLETED", completed_at=_now(), updated_at=_now(),
+                     .values(status="COMPLETED", completed_at=_time_expr(db), updated_at=_time_expr(db),
                              claimed_by=None, lease_expires_at=None))
     if res.rowcount != 1:
         db.rollback()

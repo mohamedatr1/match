@@ -96,7 +96,7 @@ Independent re-audit in `FINAL_CLOSURE_AUDIT.md` found three critical semantic d
 - **Fencing re-verified:** deterministic stale-worker scenario (A gen1 → expiry → B gen2 completes → A resumes → `StaleFencingError`, B's groups/totals intact) plus stale-heartbeat-cannot-revive test (lease bytes unchanged, fencing loss detected).
 - **Precision contract:** documented in `financial.py` (38/28/10 bounds, prec-50 contexts, finiteness); boundary tests incl. PG round-trip of max-valid amounts and clean rejection one digit above (SQLite NUMERIC-via-REAL deviation documented dev-only).
 - **Deps:** runtime vs dev/test groups split (`requirements.txt` / `requirements-dev.txt`), `requirements.lock` generated, CI installs both; one-command acceptance runner `scripts/run_acceptance.ps1`.
-- **Totals:** **84 tests** (SQLite + real PostgreSQL via pg_verify; GitHub Actions green incl. real Redis service), PG perf 2,000 pairs ≈ 4.2s.
+- **Totals:** **86 tests** (SQLite + real PostgreSQL via pg_verify; GitHub Actions green incl. real Redis service), PG perf 2,000 pairs ≈ 4–8s load-dependent.
 - **CI confirmation (2026-12-13):** after the repository was made public, the failed run for commit `f6a2db4` was re-run successfully — [run 49047788297](https://github.com/mohamedatr1/match/actions/runs/49047788297) completed/success (backend + frontend jobs). Earlier instant failures on the private repo were runner-allocation failures (no runner assigned, ~2s), not code failures.
 
 ## Release decision
