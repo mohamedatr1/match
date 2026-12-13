@@ -12,6 +12,7 @@ import logging, os
 logger = logging.getLogger("match.queue")
 QUEUE_KEY = "match:jobs:queue"
 PROCESSING_KEY = "match:jobs:processing"
+DELAYED_KEY = "match:jobs:delayed"
 
 
 class RedisJobQueue:
@@ -36,6 +37,24 @@ class RedisJobQueue:
 
     def ack(self, job_id: str) -> None:
         self.client.lrem(PROCESSING_KEY, 1, job_id)
+
+    def delay(self, job_id: str, delay_seconds: float) -> None:
+        """Park a wake-up in the delayed set instead of discarding it: the job
+        is not eligible right now (future available_at / org limit / claimed),
+        but its wake-up must not be lost. DB `available_at` stays authoritative:
+        promotion only re-offers the id; the DB claim re-checks eligibility."""
+        import time as _time
+        self.client.zadd(DELAYED_KEY, {job_id: _time.time() + delay_seconds})
+
+    def promote_due(self) -> list[str]:
+        import time as _time
+        due = self.client.zrangebyscore(DELAYED_KEY, "-inf", _time.time())
+        moved = []
+        for job_id in due:
+            self.client.zrem(DELAYED_KEY, job_id)
+            self.client.lpush(QUEUE_KEY, job_id)
+            moved.append(job_id)
+        return moved
 
     def depth(self) -> int:
         return int(self.client.llen(QUEUE_KEY))

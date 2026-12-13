@@ -103,7 +103,10 @@ def txn_dict(t: NormalizedTransaction):
             "fee_amount": money_str(t.fee_amount, t.currency), "net_settlement_amount": money_str(t.net_settlement_amount, t.currency),
             "related_reference": t.related_reference, "account_id": t.account_id,
             "import_batch_id": t.import_batch_id, "source_record_id": t.source_record_id,
-            "duplicate_candidate": t.duplicate_candidate}
+            "duplicate_candidate": t.duplicate_candidate,
+            "source_direction_raw": getattr(t, "source_direction_raw", None),
+            "sign_convention": getattr(t, "sign_convention", None),
+            "normalization_evidence": getattr(t, "normalization_evidence", {}) or {}}
 
 
 def _user_from_payload(payload: dict, db: Session) -> User:
@@ -786,6 +789,16 @@ def create_profile(body: ProfileIn, db: Session = Depends(get_db), user: User = 
     for logical in ("external_reference", "amount", "currency", "transaction_date"):
         if logical not in mapping:
             raise HTTPException(422, f"column_mapping missing {logical}")
+    from .importer import SUPPORTED_SIGN_CONVENTIONS as _SSC
+    convention = str(cfg.get("sign_convention") or "SIGNED_AS_PROVIDED").upper()
+    if convention not in _SSC:
+        raise HTTPException(422, f"unsupported sign_convention {convention!r}; supported: {sorted(_SSC)}")
+    if convention == "ABSOLUTE_WITH_DIRECTION" and not cfg.get("direction_field") and "direction" not in mapping:
+        raise HTTPException(422, "ABSOLUTE_WITH_DIRECTION requires direction_field (or a 'direction' column_mapping)")
+    if convention == "SOURCE_SPECIFIC_MAPPING":
+        m = cfg.get("source_sign_mapping") or {}
+        if not isinstance(m, dict) or not m or any(v not in (1, -1, "1", "-1", "+1") for v in m.values()):
+            raise HTTPException(422, "SOURCE_SPECIFIC_MAPPING requires source_sign_mapping {type: ±1}")
     p = ImportProfile(org_id=user.org_id, account_id=body.account_id, name=body.name,
                       version=body.version, config=cfg, created_by=user.id)
     db.add(p)
@@ -1216,7 +1229,8 @@ def confirm_match(group_id: str, body: dict, db: Session = Depends(get_db), user
         left_sum = sum((t.signed_amount for t in left_txns), Decimal(0))
         right_sum = sum((t.signed_amount for t in right_txns), Decimal(0))
         fees = sum(((t.fee_amount or Decimal(0)) for t in left_txns + right_txns), Decimal(0))
-    balanced = left_sum == right_sum or (fees > 0 and abs(left_sum) == abs(right_sum) + fees)
+    balanced = left_sum == right_sum or (fees > 0 and (left_sum >= 0) == (right_sum >= 0)
+                                         and abs(left_sum) == abs(right_sum) + fees)
     if not balanced:
         raise HTTPException(422, f"unbalanced selection: left={left_sum} right={right_sum} fees={fees} ({g.currency})")
     existing = db.execute(select(MatchAllocation).where(

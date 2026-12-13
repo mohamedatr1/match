@@ -6,7 +6,7 @@ from collections import defaultdict
 from decimal import Decimal, localcontext
 
 from sqlalchemy import select
-from .financial import FINANCIAL_CONTEXT, load_currency_scales, quantize_money
+from .financial import FINANCIAL_CONTEXT, format_money, load_currency_scales, quantize_money
 from .models import (ExceptionCase, MatchAllocation, MatchCandidate, MatchDecision, MatchGroup,
                      MatchGroupMember, NormalizedTransaction, ReconciliationRun)
 
@@ -193,8 +193,12 @@ def _run_reconciliation_inner(db, run: ReconciliationRun, left: list, right: lis
                 fee_total = fee_l + fee_r
                 if fee_total == 0:
                     continue
-                # gross (left) == net (right) + fees, sign-aware via absolute for credits
-                if abs(l.signed_amount) == abs(r.signed_amount) + fee_total and _types_compatible(l.transaction_type, r.transaction_type) \
+                # Signed fee equation (canonical direction): gross and net must have
+                # the SAME economic direction, and |gross| == |net| + explicit fees.
+                # Opposite-direction records can never fee-match (abs() alone lied).
+                if (l.signed_amount >= 0) == (r.signed_amount >= 0) \
+                        and abs(l.signed_amount) == abs(r.signed_amount) + fee_total \
+                        and _types_compatible(l.transaction_type, r.transaction_type) \
                         and _days(l.transaction_at, r.transaction_at) <= tol_days:
                     cands.append((r, fee_total))
             if len(cands) == 1 and refs_mode == "unique_amount":
@@ -205,17 +209,21 @@ def _run_reconciliation_inner(db, run: ReconciliationRun, left: list, right: lis
                     if x.id in matched_left or x.id == l.id:
                         continue
                     xf = (x.fee_amount or Decimal(0)) + (r.fee_amount or Decimal(0))
-                    if xf > 0 and abs(x.signed_amount) == abs(r.signed_amount) + xf:
+                    if xf > 0 and (x.signed_amount >= 0) == (r.signed_amount >= 0) \
+                            and abs(x.signed_amount) == abs(r.signed_amount) + xf:
                         rivals += 1
                 if rivals:
                     cands = []
             if len(cands) == 1:
                 r, fee_total = cands[0]
+                _fm = lambda v: format_money(v, l.currency)
                 add_group("FEE_ADJUSTED", "SUGGESTED", l.currency, [l], [r],
-                          {"matched_on": ["gross==net+fee", refs_mode],
-                           "gross": str(l.signed_amount), "net": str(r.signed_amount),
-                           "fee_total": str(fee_total),
-                           "left_fee": str(fee_l), "right_fee": str(r.fee_amount or 0),
+                          {"matched_on": ["signed gross == signed net + explicit fees (same direction)", refs_mode],
+                           "equation": f"{_fm(l.signed_amount)} == {_fm(r.signed_amount)} + {_fm(fee_total)} (same-direction signed)",
+                           "gross": _fm(l.signed_amount), "net": _fm(r.signed_amount),
+                           "directions": {"left": l.direction, "right": r.direction},
+                           "fee_total": _fm(fee_total),
+                           "left_fee": _fm(fee_l), "right_fee": _fm(r.fee_amount or 0),
                            "fee_explains_difference": True}, fee_total)
                 done = True
                 break
@@ -242,17 +250,22 @@ def _run_reconciliation_inner(db, run: ReconciliationRun, left: list, right: lis
             continue
         if r.transaction_type in ("refund", "reversal", "chargeback"):
             target_ref = r.related_reference or r.refund_reference or r.reversal_reference or r.external_reference
+            # Inverse economic effect required: original and refund/reversal must
+            # have OPPOSITE canonical signs and equal magnitude. Same-sign
+            # records never link (they are not refunds/reversals economically).
             cands = [l for l in left if l.id not in matched_left and l.currency == r.currency
                      and _norm_ref(target_ref, ref_mode) in (_norm_ref(l.external_reference, ref_mode), _norm_ref(l.related_reference or "", ref_mode))
+                     and l.signed_amount * r.signed_amount < 0
                      and abs(l.signed_amount) == abs(r.signed_amount)]
             if len(cands) == 1:
                 l = cands[0]
                 cls = "REFUND_LINKED" if r.transaction_type == "refund" else (
                     "REVERSAL_LINKED" if r.transaction_type == "reversal" else "CHARGEBACK_LINKED")
                 add_group(cls, "SUGGESTED", l.currency, [l], [r],
-                          {"linked_via": str(target_ref), "left_amount": str(l.signed_amount),
-                           "right_amount": str(r.signed_amount),
-                           "note": "refund/reversal linked by validated reference; not treated as duplicate"})
+                          {"linked_via": str(target_ref),
+                           "left_amount": format_money(l.signed_amount, l.currency),
+                           "right_amount": format_money(r.signed_amount, r.currency),
+                           "note": "refund/reversal linked by validated reference + opposite canonical direction; not treated as duplicate"})
 
     # ---- Phase 4: bounded grouped settlement ----
     # 1:N : one left settled by multiple rights (sum exact)
@@ -482,6 +495,10 @@ def recompute_run_totals(db, run: ReconciliationRun) -> dict:
     groups_with_allocations = set(db.execute(
         select(MatchAllocation.group_id).where(MatchAllocation.run_id == run.id)).scalars().all())
     # 2) Membership by current status for everything not explicitly allocated.
+    # NO legacy fallback: a CONFIRMED group without allocation rows is
+    # legacy-unverified — its members count as PENDING REVIEW (or AMBIGUOUS
+    # for ambiguous-origin groups), never as confirmed, until the controlled
+    # legacy migration (app.legacy_migration) proves them.
     for g in groups:
         members = db.execute(select(_Member).where(_Member.group_id == g.id)).scalars().all()
         for m in members:
@@ -492,8 +509,10 @@ def recompute_run_totals(db, run: ReconciliationRun) -> dict:
                     # unselected members of suggested-origin groups fall to unmatched.
                     if g.classification == "AMBIGUOUS":
                         (amb_l if m.side == "left" else amb_r).add(m.transaction_id)
+                elif g.classification == "AMBIGUOUS":
+                    (amb_l if m.side == "left" else amb_r).add(m.transaction_id)
                 else:
-                    (conf_l if m.side == "left" else conf_r).add(m.transaction_id)  # legacy fallback
+                    (pend_l if m.side == "left" else pend_r).add(m.transaction_id)
             elif g.status == "SUGGESTED":
                 (pend_l if m.side == "left" else pend_r).add(m.transaction_id)
             elif g.status == "AMBIGUOUS":

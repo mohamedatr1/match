@@ -169,6 +169,62 @@ def extract_rows(file_type: str, data: bytes) -> list[dict]:
         wb.close()
 
 
+SUPPORTED_SIGN_CONVENTIONS = {
+    "SIGNED_AS_PROVIDED", "CREDIT_POSITIVE", "DEBIT_POSITIVE",
+    "ABSOLUTE_WITH_DIRECTION", "SOURCE_SPECIFIC_MAPPING",
+}
+_CREDIT_WORDS = {"credit", "cr", "in", "inflow", "received", "receive", "incoming", "+"}
+_DEBIT_WORDS = {"debit", "dr", "out", "outflow", "paid", "pay", "outgoing", "-"}
+
+
+def canonicalize_sign(source_amount, cfg: dict, txn_type: str, direction_raw, amount_text=None):
+    """Apply the profile's explicit sign convention.
+
+    Canonical semantics: positive = money IN to the business (economic credit),
+    negative = money OUT (economic debit). Returns (canonical_amount, evidence).
+    Raises FinancialError when direction cannot be determined — never guesses.
+    """
+    from decimal import Decimal as _Dec
+    convention = str(cfg.get("sign_convention") or "SIGNED_AS_PROVIDED").upper()
+    if convention not in SUPPORTED_SIGN_CONVENTIONS:
+        raise FinancialError(f"unsupported sign_convention {convention!r}")
+    src = _Dec(source_amount)
+    evidence = {
+        "sign_convention": convention,
+        "perspective": cfg.get("perspective"),
+        "source_amount_text": str(amount_text) if amount_text is not None else str(src),
+        "source_amount": str(src),
+        "source_direction_raw": str(direction_raw) if direction_raw is not None else None,
+    }
+    if convention in ("SIGNED_AS_PROVIDED", "CREDIT_POSITIVE"):
+        canonical = src
+    elif convention == "DEBIT_POSITIVE":
+        canonical = -src
+    elif convention == "ABSOLUTE_WITH_DIRECTION":
+        if direction_raw is None or str(direction_raw).strip() == "":
+            raise FinancialError("ABSOLUTE_WITH_DIRECTION requires a direction value (direction_field)")
+        word = str(direction_raw).strip().lower()
+        mapping = cfg.get("direction_mapping") or {}
+        credit_words = {str(x).lower() for x in mapping.get("credit", [])} | _CREDIT_WORDS
+        debit_words = {str(x).lower() for x in mapping.get("debit", [])} | _DEBIT_WORDS
+        if word in credit_words:
+            canonical = abs(src)
+        elif word in debit_words:
+            canonical = -abs(src)
+        else:
+            raise FinancialError(f"unrecognized direction value {direction_raw!r}")
+    else:  # SOURCE_SPECIFIC_MAPPING
+        mapping = cfg.get("source_sign_mapping") or {}
+        mult = mapping.get(txn_type)
+        if mult not in (1, -1, "1", "-1", "+1"):
+            raise FinancialError(
+                f"SOURCE_SPECIFIC_MAPPING has no ±1 multiplier for transaction_type {txn_type!r}")
+        canonical = src * _Dec(int(mult))
+    evidence["canonical_amount"] = str(canonical)
+    evidence["canonical_direction"] = "credit" if canonical >= 0 else "debit"
+    return canonical, evidence
+
+
 def validate_and_normalize_preview(row: dict, cfg: dict, scales: dict | None = None):
     """Returns (normalized_dict_or_None, errors list). Never mutates `row` evidence."""
     errors = []
@@ -194,14 +250,22 @@ def validate_and_normalize_preview(row: dict, cfg: dict, scales: dict | None = N
     currency = str(currency_raw).strip().upper() if currency_raw is not None else ""
     if currency and not CURRENCY_RE.match(currency):
         errors.append(f"invalid currency code {currency!r}")
+    # transaction type resolved early: SOURCE_SPECIFIC_MAPPING keys depend on it
+    ttype_raw_early = str(get("transaction_type") or "payment").strip().lower()
+    ttype_early = TYPE_ALIASES.get(ttype_raw_early, ttype_raw_early)
+    direction_field = cfg.get("direction_field")
+    direction_raw = row.get(direction_field) if direction_field else get("direction")
     amount = None
+    normalization_evidence: dict = {}
     amount_text = get("amount")
     if amount_text is not None and str(amount_text).strip() != "":
         # Exactness enforced against authoritative currency metadata (DB scales
         # when callers pass them; seeded ISO fallback otherwise). No rounding.
         try:
-            amount = validate_amount_for_currency(
+            source_amount = validate_amount_for_currency(
                 str(amount_text), currency, decimal_sep=dec_sep, thousands_sep=thou_sep, scales=scales)
+            amount, normalization_evidence = canonicalize_sign(
+                source_amount, cfg, ttype_early, direction_raw, amount_text=str(amount_text))
         except FinancialError as e:
             errors.append(str(e))
     fee = None
@@ -233,8 +297,6 @@ def validate_and_normalize_preview(row: dict, cfg: dict, scales: dict | None = N
     normalized = None
     if not errors and amount is not None and txn_at is not None and currency:
         direction = "credit" if amount >= 0 else "debit"
-        # Canonical signed amount: keep sign from source (profile sign_convention documented:
-        # 'signed' default. 'absolute_with_direction' not silently guessed; importer stores signed.)
         normalized = {
             "external_reference": ext_ref,
             "transaction_type": ttype,
@@ -245,6 +307,9 @@ def validate_and_normalize_preview(row: dict, cfg: dict, scales: dict | None = N
             "fee_amount": fee,
             "related_reference": str(related).strip() if related and str(related).strip() else None,
             "original_amount_text": str(amount_text),
+            "source_direction_raw": str(direction_raw)[:64] if direction_raw is not None else None,
+            "sign_convention": str(cfg.get("sign_convention") or "SIGNED_AS_PROVIDED").upper(),
+            "normalization_evidence": normalization_evidence,
         }
     return normalized, errors
 
@@ -286,6 +351,9 @@ def commit_batch(db, batch: ImportBatch, actor_id: str) -> int:
             signed_amount=norm["signed_amount"], currency=norm["currency"],
             original_amount_text=norm["original_amount_text"], transaction_at=norm["transaction_at"],
             fee_amount=fee, net_settlement_amount=net,
+            source_direction_raw=norm.get("source_direction_raw"),
+            sign_convention=norm.get("sign_convention"),
+            normalization_evidence=norm.get("normalization_evidence") or {},
             related_reference=norm["related_reference"],
             refund_reference=norm["related_reference"] if norm["transaction_type"] == "refund" else None,
             reversal_reference=norm["related_reference"] if norm["transaction_type"] == "reversal" else None,

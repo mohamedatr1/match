@@ -289,16 +289,17 @@ def test_audit_concurrent_appends_and_deletion_detection():
     import sys, os, threading
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
     from app.audit import append_audit, verify_chain
-    from app.database import SessionLocal
+    from app.database import Base, SessionLocal, engine
     from app.models import AuditEvent, Organization
     from sqlalchemy import func, select
+    Base.metadata.create_all(bind=engine)  # standalone-safe if no client fixture ran first
     db = SessionLocal()
     org = Organization(name="Audit Concurrent Co")
     db.add(org); db.commit(); org_id = org.id; db.close()
 
     def work(n):
         for i in range(3):
-            for attempt in range(10):
+            for attempt in range(25):
                 s = SessionLocal()
                 try:
                     append_audit(s, org_id, None, f"worker-{n}", "test.append", "test", str(n))

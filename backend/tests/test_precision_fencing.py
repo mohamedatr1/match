@@ -154,6 +154,44 @@ def test_stale_heartbeat_and_failure_writes_rejected(client, owner):
             break
 
 
+def test_stale_heartbeat_cannot_revive_reclaimed_lease(client, owner):
+    """Heartbeat racing reclaim: gen-1 heartbeat writes nothing after gen-2 claim."""
+    import threading, time as _time
+    from app.database import SessionLocal
+    from app.models import Job
+    from app.worker import _db_now, _heartbeat, claim_next_job, process_job
+    from sqlalchemy import update
+    run_id, job_id = _async_run(client, owner, "HB")
+    db = SessionLocal()
+    job_a = claim_next_job(db, "worker-A")
+    assert job_a.id == job_id and job_a.fencing_generation == 1
+    db.execute(update(Job).where(Job.id == job_id)
+               .values(lease_expires_at=_db_now(db) - timedelta(seconds=1)))
+    db.commit()
+    job_b = claim_next_job(db, "worker-B")
+    assert job_b.fencing_generation == 2
+    lease_before = job_b.lease_expires_at
+    db.close()
+    stop = threading.Event()
+    lost = threading.Event()
+    hb = threading.Thread(target=_heartbeat,
+                          args=(job_id, "worker-A", 1, stop, 120, lost),
+                          kwargs={"interval_seconds": 0.05}, daemon=True)
+    hb.start()
+    _time.sleep(0.4)
+    stop.set()
+    hb.join(timeout=5)
+    db = SessionLocal()
+    try:
+        now = db.get(Job, job_id)
+        assert now.claimed_by == "worker-B" and now.fencing_generation == 2
+        assert now.lease_expires_at == lease_before  # stale heartbeat changed nothing
+        assert lost.is_set()  # heartbeat detected fencing loss
+        process_job(db, now)  # B completes cleanly
+    finally:
+        db.close()
+
+
 def test_concurrent_claims_are_disjoint(client, owner):
     from app.database import SessionLocal
     from app.worker import claim_next_job

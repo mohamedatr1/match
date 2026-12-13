@@ -171,6 +171,9 @@ class NormalizedTransaction(Base):
     fee_amount: Mapped[Decimal | None] = mapped_column(MONEY)
     net_settlement_amount: Mapped[Decimal | None] = mapped_column(MONEY)
     related_reference: Mapped[str | None] = mapped_column(String(500))
+    source_direction_raw: Mapped[str | None] = mapped_column(String(64))
+    sign_convention: Mapped[str | None] = mapped_column(String(32))
+    normalization_evidence: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     refund_reference: Mapped[str | None] = mapped_column(String(500))
     reversal_reference: Mapped[str | None] = mapped_column(String(500))
     duplicate_candidate: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -390,6 +393,18 @@ class Job(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class LegacyMigrationOutcome(Base):
+    """Deterministic outcome record for legacy CONFIRMED-group migration (idempotent)."""
+    __tablename__ = "legacy_migration_outcomes"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    group_id: Mapped[str] = mapped_column(ForeignKey("match_groups.id"), nullable=False, unique=True, index=True)
+    org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), nullable=False, index=True)
+    outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    member_checksum: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
 class RateLimitEvent(Base):

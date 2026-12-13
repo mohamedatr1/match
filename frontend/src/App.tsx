@@ -487,16 +487,18 @@ function Transactions({ fail }: any) {
       <button onClick={() => { setPage(1); load(1, q); }}>Search</button>
       <span className="muted">{total} records</span></div>
     <div className="card" style={{ padding: 0, overflowX: "auto" }}>
-      <table><thead><tr><th>Reference</th><th>Type</th><th className="num">Amount</th><th>Cur</th><th>Original text</th><th>Fee</th><th>Date</th></tr></thead>
+      <table><thead><tr><th>Reference</th><th>Type</th><th>Direction</th><th className="num">Amount</th><th>Cur</th><th>Original text</th><th>Fee</th><th>Date</th></tr></thead>
         <tbody>{items.map((t) => <tr key={t.id} onClick={async () => { const d = await loadOrFail(fail, () => api.get(`/api/v1/transactions/${t.id}`)); if (d) setDetail(d); }} style={{ cursor: "pointer" }}>
-          <td>{t.external_reference}</td><td>{t.transaction_type}</td><td className="num">{fmtAmount(t.signed_amount)}</td><td>{t.currency}</td>
+          <td>{t.external_reference}</td><td>{t.transaction_type}</td><td>{t.direction === "credit" ? "Credit (in)" : "Debit (out)"}</td><td className="num">{fmtAmount(t.signed_amount)}</td><td>{t.currency}</td>
           <td className="mono">{t.original_amount_text}</td><td className="num">{fmtAmount(t.fee_amount)}</td><td>{(t.transaction_at || "").slice(0, 10)}</td></tr>)}</tbody></table>
       {items.length === 0 && <p className="muted" style={{ padding: 14 }}>No committed transactions.</p>}
     </div>
     <div className="row"><button disabled={page <= 1} onClick={() => { setPage(page - 1); load(page - 1); }}>Previous</button>
       <span className="muted">Page {page}</span><button disabled={page * 100 >= total} onClick={() => { setPage(page + 1); load(page + 1); }}>Next</button></div>
     {detail && <div className="card"><h2 style={{ marginTop: 0 }}>Transaction detail — {detail.external_reference}</h2>
-      <p className="evidence">Normalized: {detail.signed_amount} {detail.currency} · fee {fmtAmount(detail.fee_amount)} · net {fmtAmount(detail.net_settlement_amount)}</p>
+      <p className="evidence">Normalized: {detail.signed_amount} {detail.currency} ({detail.direction}) · fee {fmtAmount(detail.fee_amount)} · net {fmtAmount(detail.net_settlement_amount)}</p>
+      <p className="evidence">Sign convention: {detail.sign_convention || "SIGNED_AS_PROVIDED"} · Source direction: {detail.source_direction_raw || "— (from amount sign)"}</p>
+      <p className="evidence">Normalization: {fmtEv(detail.normalization_evidence)}</p>
       <p className="evidence">Original evidence: {fmtEv(detail.source_record?.raw)} (row {detail.source_record?.row_number})</p>
       <p className="evidence">Related reference: {detail.related_reference || "—"} · Original amount text: <span className="mono">{detail.original_amount_text}</span></p></div>}
   </>);

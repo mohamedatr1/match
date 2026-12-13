@@ -294,3 +294,67 @@ def test_redis_queue_transport_and_worker(client, owner):
     assert q.depth() == 0
     ms = client.get(f"/api/v1/runs/{r.json()['id']}/matches?size=500", headers=owner["headers"]).json()["items"]
     assert len(ms) == 1, ms
+
+
+def test_redis_future_job_not_executed_early_and_wakeup_not_lost(client, owner):
+    """A Redis wake-up for a job whose available_at is in the future must be
+    delayed-requeued (not ack-discarded, not executed early), then run once
+    the DB says it is due. Works on fakeredis locally / real Redis via REDIS_URL."""
+    import sys, os
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+    from datetime import datetime, timedelta, timezone
+    from app.database import SessionLocal
+    from app.models import Job
+    from app.queue import RedisJobQueue
+    from app.worker import process_next
+    from sqlalchemy import update
+    if os.environ.get("REDIS_URL"):
+        import redis as _redis
+        _real = _redis.Redis.from_url(os.environ["REDIS_URL"], decode_responses=True, protocol=2)
+        _real.flushdb()
+        q = RedisJobQueue(client=_real)
+    else:
+        import fakeredis
+        q = RedisJobQueue(client=fakeredis.FakeRedis(decode_responses=True))
+    la, lp = setup_account_profile(client, owner, "FQ-L")
+    ra, rp = setup_account_profile(client, owner, "FQ-R")
+    lb = upload_csv(client, owner, lp, la, HEADER + "FQ1,10.00,USD,payment,2026-01-05,,\n").json()["id"]
+    rb = upload_csv(client, owner, rp, ra, HEADER + "FQ1,10.00,USD,settlement,2026-01-05,,\n").json()["id"]
+    commit_import(client, owner, lb); commit_import(client, owner, rb)
+    rule = client.post("/api/v1/rules", json={"name": "fq-rule", "version": 1, "config": {}}, headers=owner["headers"]).json()
+    r = client.post("/api/v1/runs", json={"rule_id": rule["id"], "left_batch_ids": [lb], "right_batch_ids": [rb],
+                                          "async_mode": True}, headers=owner["headers"])
+    assert r.status_code == 201, r.text
+    job_id, run_id = r.json()["job_id"], r.json()["id"]
+    # schedule 1h in the future (DB is authoritative)
+    db = SessionLocal()
+    try:
+        future = datetime.now(timezone.utc) + timedelta(hours=1)
+        if db.bind.dialect.name == "sqlite":
+            future = future.replace(tzinfo=None)
+        db.execute(update(Job).where(Job.id == job_id).values(available_at=future))
+        db.commit()
+    finally:
+        db.close()
+    q.enqueue(job_id)
+    assert process_next(worker_id="fq-worker", queue=q) is True  # consumed wake-up...
+    run = client.get(f"/api/v1/runs/{run_id}", headers=owner["headers"]).json()
+    assert run["status"] == "RUNNING", run  # ...but NOT executed early
+    # wake-up was delayed, not lost: it sits in the delayed set
+    delayed = q.client.zrange("match:jobs:delayed", 0, -1)
+    assert job_id in delayed, delayed
+    # make it due in DB; fast-forward the delayed score by requeueing manually
+    db = SessionLocal()
+    try:
+        past = datetime.now(timezone.utc) - timedelta(seconds=1)
+        if db.bind.dialect.name == "sqlite":
+            past = past.replace(tzinfo=None)
+        db.execute(update(Job).where(Job.id == job_id).values(available_at=past))
+        db.commit()
+    finally:
+        db.close()
+    q.client.zrem("match:jobs:delayed", job_id)
+    q.enqueue(job_id)
+    assert process_next(worker_id="fq-worker", queue=q) is True
+    run2 = client.get(f"/api/v1/runs/{run_id}", headers=owner["headers"]).json()
+    assert run2["status"] == "COMPLETED", run2

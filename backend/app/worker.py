@@ -64,49 +64,76 @@ def claim_next_job(db, worker_id: str, lease_seconds: int = LEASE_SECONDS) -> Jo
     return None
 
 
+def _claimable_condition(now, is_pg):
+    from sqlalchemy import or_, and_
+    expired_cond = (Job.lease_expires_at < func.now()) if is_pg else (Job.lease_expires_at < now)
+    return or_(
+        and_(Job.status == "QUEUED", (Job.available_at.is_(None)) | (Job.available_at <= now)),
+        and_(Job.status == "CLAIMED", Job.lease_expires_at.is_not(None), expired_cond),
+    )
+
+
+def _attempt_claim(db, cand: Job, worker_id: str, lease_seconds: int) -> Job | None:
+    """THE authoritative claim operation (both DB polling and Redis paths).
+
+    Serializes per-organization claims (PostgreSQL: FOR UPDATE lock on the
+    organizations row; SQLite: writer serialization), enforces the org
+    concurrency ceiling inside that serialization, then CAS-updates the job
+    with eligibility re-checked in the UPDATE itself (available_at arrived,
+    status QUEUED or genuinely-expired CLAIMED) and increments the fencing
+    generation. The candidate pre-read is used only for org/id — never for
+    eligibility decisions."""
+    from .models import Organization
+    now = _db_now(db)
+    is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
+    if is_pg:
+        db.execute(select(Organization.id).where(Organization.id == cand.org_id).with_for_update())
+    if cand.status != "CLAIMED":  # expired-lease reclaim does not consume a new slot
+        claimed_count = db.execute(
+            select(func.count()).select_from(Job).where(
+                Job.org_id == cand.org_id, Job.status == "CLAIMED",
+                (Job.lease_expires_at.is_(None)) | (Job.lease_expires_at > now))).scalar()
+        if claimed_count >= PER_ORG_CONCURRENCY:
+            db.rollback()
+            return None
+    res = db.execute(
+        update(Job).where(Job.id == cand.id, _claimable_condition(now, is_pg))
+        .values(status="CLAIMED", claimed_by=worker_id,
+                lease_expires_at=now + timedelta(seconds=lease_seconds),
+                attempts=Job.attempts + 1,
+                fencing_generation=Job.fencing_generation + 1,
+                last_heartbeat_at=now, updated_at=now))
+    db.commit()
+    if res.rowcount == 1:
+        db.expire_all()
+        return db.get(Job, cand.id)
+    return None
+
+
 def _claim_next_job_once(db, worker_id: str, lease_seconds: int = LEASE_SECONDS) -> Job | None:
     now = _db_now(db)
     is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
-    expired_cond = (Job.lease_expires_at < func.now()) if is_pg else (Job.lease_expires_at < now)
+    if is_pg:
+        expired_cond = Job.lease_expires_at < func.now()
+    else:
+        expired_cond = Job.lease_expires_at < now
     from sqlalchemy import or_, and_
-
-    def make_claimable():
-        return or_(
-            and_(Job.status == "QUEUED", (Job.available_at.is_(None)) | (Job.available_at <= now)),
-            and_(Job.status == "CLAIMED", Job.lease_expires_at.is_not(None), expired_cond),
-        )
-    candidates = db.execute(select(Job).where(make_claimable()).order_by(Job.created_at).limit(50)).scalars().all()
+    claimable = or_(
+        and_(Job.status == "QUEUED", (Job.available_at.is_(None)) | (Job.available_at <= now)),
+        and_(Job.status == "CLAIMED", Job.lease_expires_at.is_not(None), expired_cond),
+    )
+    candidates = db.execute(select(Job).where(claimable).order_by(Job.created_at).limit(50)).scalars().all()
     for cand in candidates:
-        if cand.status == "CLAIMED":
-            # reclaiming an expired lease: does not count against the org limit
-            pass
-        else:
-            claimed_count = db.execute(
-                select(func.count()).select_from(Job).where(
-                    Job.org_id == cand.org_id, Job.status == "CLAIMED",
-                    (Job.lease_expires_at.is_(None)) | (Job.lease_expires_at > now))).scalar()
-            if claimed_count >= PER_ORG_CONCURRENCY:
-                continue
-        # Atomic CAS claim: eligibility is re-checked in the UPDATE itself under
-        # row locks — no reliance on the stale candidate pre-read. Every claim
-        # (incl. reclaim) increments the fencing generation.
-        res = db.execute(
-            update(Job).where(Job.id == cand.id, make_claimable())
-            .values(status="CLAIMED", claimed_by=worker_id,
-                    lease_expires_at=now + timedelta(seconds=lease_seconds),
-                    attempts=Job.attempts + 1,
-                    fencing_generation=Job.fencing_generation + 1,
-                    last_heartbeat_at=now, updated_at=now))
-        db.commit()
-        if res.rowcount == 1:
-            db.expire_all()
-            return db.get(Job, cand.id)
+        job = _attempt_claim(db, cand, worker_id, lease_seconds)
+        if job is not None:
+            return job
     return None
 
 
 def _heartbeat(job_id: str, worker_id: str, generation: int, stop: threading.Event,
-               lease_seconds: int, lost: threading.Event | None = None):
-    interval = max(5, lease_seconds // 4)
+               lease_seconds: int, lost: threading.Event | None = None,
+               interval_seconds: float | None = None):
+    interval = interval_seconds if interval_seconds is not None else max(5, lease_seconds // 4)
     while not stop.wait(interval):
         db = SessionLocal()
         try:
@@ -201,19 +228,19 @@ def process_job(db, job: Job) -> None:
 
 
 def claim_specific_job(db, job_id: str, worker_id: str, lease_seconds: int = LEASE_SECONDS) -> Job | None:
-    """Atomically claim one specific queued job (used by the Redis transport path)."""
-    now = _db_now(db)
-    res = db.execute(update(Job).where(Job.id == job_id, Job.status == "QUEUED")
-                     .values(status="CLAIMED", claimed_by=worker_id,
-                             lease_expires_at=now + timedelta(seconds=lease_seconds),
-                             attempts=Job.attempts + 1,
-                             fencing_generation=Job.fencing_generation + 1,
-                             last_heartbeat_at=now, updated_at=now))
-    db.commit()
-    if res.rowcount != 1:
-        return None
-    db.expire_all()
-    return db.get(Job, job_id)
+    """Claim one specific job through the SAME authoritative operation as DB
+    polling (available_at, lease expiry, org quota, fencing) — Redis is only
+    a wake-up transport and must never bypass eligibility."""
+    for attempt in range(6):
+        try:
+            cand = db.get(Job, job_id)
+            if cand is None:
+                return None
+            return _attempt_claim(db, cand, worker_id, lease_seconds)
+        except OperationalError:
+            db.rollback()
+            time.sleep(0.1 * (attempt + 1))
+    return None
 
 
 def _run_claimed(db, job: Job, worker_id: str, lease_seconds: int) -> None:
@@ -242,11 +269,24 @@ def process_next(worker_id: str | None = None, lease_seconds: int = LEASE_SECOND
     db = SessionLocal()
     try:
         if queue is not None:
+            try:
+                queue.promote_due()
+            except Exception as e:
+                logger.warning("redis promote_due failed: %s", e)
             job_id = queue.dequeue(timeout=1)
             if job_id:
+                row = db.get(Job, job_id)
+                if row is None or row.status in ("COMPLETED", "DEAD", "FAILED", "CANCELLED"):
+                    queue.ack(job_id)  # terminal/unknown: duplicate wake-up safely discarded
+                    return True
                 job = claim_specific_job(db, job_id, worker_id, lease_seconds=lease_seconds)
                 if job is None:
-                    queue.ack(job_id)  # already claimed/completed elsewhere: duplicate delivery discarded
+                    # Not eligible right now (future available_at / org limit /
+                    # claimed by another worker): delayed-requeue the wake-up —
+                    # never ack-discard it, never execute early. DB stays
+                    # authoritative; promotion only re-offers the id later.
+                    queue.delay(job_id, 5)
+                    queue.ack(job_id)
                     return True
                 _run_claimed(db, job, worker_id, lease_seconds)
                 queue.ack(job_id)
