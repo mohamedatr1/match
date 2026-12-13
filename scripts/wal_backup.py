@@ -17,7 +17,7 @@ recover: restore latest base backup, set restore_command to fetch from
 ARCHIVE_DIR, touch recovery.signal, start — PostgreSQL replays WAL to the
 target time / end of archive.
 """
-import argparse, shutil, subprocess, sys, time
+import argparse, os, shutil, subprocess, sys, time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -38,8 +38,21 @@ def base_backup(db_url: str, backup_dir: Path) -> Path:
     dest = backup_dir / ("base-" + datetime.now().strftime("%Y%m%d-%H%M%S"))
     if dest.exists():
         shutil.rmtree(dest)
-    _run([str(pg_bin("pg_basebackup.exe")), "-D", str(dest), "-X", "stream", "--checkpoint=fast",
-          "--dbname=" + db_url, "-v"])
+    # NOTE: pg_basebackup rejects URI strings after --dbname (parsed as conninfo
+    # key=value); pass host/port/user/dbname as separate flags.
+    from urllib.parse import urlparse
+    u = urlparse(db_url)
+    args = [str(pg_bin("pg_basebackup.exe")), "-D", str(dest), "-X", "stream", "--checkpoint=fast", "-v"]
+    if u.hostname:
+        args += ["-h", u.hostname]
+    if u.port:
+        args += ["-p", str(u.port)]
+    if u.username:
+        args += ["-U", u.username]
+    # This build takes no positional dbname; select the database via PGDATABASE.
+    if u.path and u.path != "/":
+        os.environ["PGDATABASE"] = u.path.lstrip("/")
+    _run(args)
     # Force WAL switch so the just-backup WAL segment reaches the archive promptly.
     _run([str(pg_bin("psql.exe")), db_url, "-q", "-c", "SELECT pg_switch_wal();"])
     return dest

@@ -584,6 +584,8 @@ def sso_callback(request: Request, code: str | None = None, state: str | None = 
 def me(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     org = db.get(Organization, user.org_id)
     return {"id": user.id, "email": user.email, "role": user.role, "org_id": user.org_id,
+            "org_name": org.name if org else None,
+            "is_demo": bool(org and "SYNTHETIC DEMO" in (org.name or "")),
             "auth_provider": getattr(user, "auth_provider", "local"),
             "mfa_enabled": bool(getattr(user, "totp_enabled", False)),
             "mfa_enrollment_required": bool(org is not None and getattr(org, "require_mfa", False)

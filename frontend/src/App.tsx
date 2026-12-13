@@ -131,6 +131,9 @@ export default function App() {
         <main className="main">
           {err && <div className="err" role="alert">{err}</div>}
           {msg && <div className="okbox" role="status">{msg}</div>}
+          {me?.is_demo && <div className="err" role="status" style={{ background: "#fdf6e0", borderColor: "#e3cf8f", color: "#7a5b12" }}>
+            SYNTHETIC DEMO DATA — all records in this workspace are fictional. Reset anytime with <span className="mono">python -m app.demo_seed --reset</span>.
+          </div>}
           <ErrorBoundary key={section}>
           {section === "overview" && <Overview fail={fail} goto={go} />}
           {section === "sources" && <Sources fail={fail} ok={setMsg} />}

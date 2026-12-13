@@ -48,6 +48,7 @@ docker compose up --build
 .\.venv\Scripts\python scripts\pg_verify.py                # 72 tests on real PostgreSQL (embedded, no Docker) + PG perf
 .\.venv\Scripts\python scripts\load_test.py                # concurrent reads + confirm/finalize race invariants (live server)
 .\.venv\Scripts\python scripts\wal_restore_verify.py       # WAL point-in-time recovery drill (base backup + replay)
+.\scripts\run_acceptance.ps1                               # full acceptance suite (SQLite+PG+backups+live checks)
 npm run build --prefix frontend                            # type-check + production build
 node frontend\browser_smoke.mjs                            # Playwright browser smoke (installed Chromium-family)
 .\.venv\Scripts\python scripts\e2e_live.py                 # 25 live HTTP checks against the RUNNING server (:8011)

@@ -1,0 +1,10 @@
+reference,amount,currency,type,date,fee,related_ref
+ORD-2001,250.00,USD,payment,2026-03-01,,
+ORD-2002,80.00,USD,payment,2026-03-01,,
+ORD-2003,120.00,USD,payment,2026-03-02,,
+ORD-2004,60.00,USD,payment,2026-03-03,,
+ORD-2005,45.00,USD,payment,2026-03-04,,
+ORD-2006,200.00,USD,payment,2026-03-04,,
+ORD-2007,30.00,USD,payment,2026-03-05,,
+AMB-2008,75.00,USD,payment,2026-03-05,,
+MISS-2009,55.00,USD,payment,2026-03-06,,

@@ -1,0 +1,11 @@
+reference,amount,currency,type,date,fee,related_ref
+ORD-2001,250.00,USD,settlement,2026-03-03,7.50,
+ORD-2002,80.00,USD,settlement,2026-03-03,2.40,
+ORD-2003,60.00,USD,settlement,2026-03-04,,ORD-2003
+ORD-2003B,60.00,USD,settlement,2026-03-04,,ORD-2003
+ORD-2004,58.00,USD,settlement,2026-03-05,2.00,
+ORD-2006A,120.00,USD,settlement,2026-03-05,,ORD-2006
+ORD-2006B,80.00,USD,settlement,2026-03-05,,ORD-2006
+AMB-2008,75.00,USD,settlement,2026-03-06,,
+AMB-2008,75.00,USD,settlement,2026-03-06,,
+REF-2004,-60.00,USD,refund,2026-03-08,,ORD-2004

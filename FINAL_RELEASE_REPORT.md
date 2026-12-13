@@ -103,6 +103,8 @@ Independent re-audit in `FINAL_CLOSURE_AUDIT.md` found three critical semantic d
 **APPROVED for controlled production deployment (single-node, internal finance-team use)** with the caveats above.
 **NOT approved** for multi-instance scale-out until the Redis queue is deployed against a real Redis and load-tested, WAL backups are automated with off-site copies (drill-verified locally), and SSO is registered with your IdP. Internet-facing use additionally needs an MFA enrollment policy at your org level.
 
+> **Consolidated verdicts (2026-12-13, supersedes the two lines above):** see `FINAL_FINANCIAL_RELEASE_REPORT.md` — Portfolio publication: **VERIFIED** · Single-node production: **APPROVED with conditions** · Multi-instance: **PARTIALLY VERIFIED** (single-host multi-worker soak passed; multi-host pending) · Internet-facing: **NOT VERIFIED**. Redis is now verified against a real server locally and in CI; WAL backups are automated and drill-verified; SSO flow is verified locally pending your IdP registration.
+
 | Gate (§18) | Verdict |
 |---|---|
 | Precision validated, never silently rounded | VERIFIED |
