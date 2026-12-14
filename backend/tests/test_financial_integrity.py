@@ -296,7 +296,13 @@ def test_audit_hash_v2_binds_attribution_and_v1_legacy_verifies():
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
     org = Organization(name="Audit Hash v2 Co")
-    db.add(org); db.commit(); org_id = org.id; user_id = "actor-123"
+    db.add(org); db.flush()
+    # real user row: PostgreSQL enforces the actor_id FK (SQLite does not)
+    from app.models import User
+    from app.security import hash_password
+    actor = User(org_id=org.id, email="actor@test.local", password_hash=hash_password("actor-pass-123"), role="owner")
+    db.add(actor); db.commit()
+    org_id = org.id; user_id = actor.id
     try:
         # simulate a pre-v2 legacy event written with the v1 scheme
         ev1 = AuditEvent(org_id=org_id, seq=1, actor_id=user_id, actor_label="legacy@x",
@@ -315,7 +321,10 @@ def test_audit_hash_v2_binds_attribution_and_v1_legacy_verifies():
         assert res["ok"] is True and res["hash_versions"] == {"v1_legacy": 1, "v2": 1}, res
 
         # tampering actor_id on the v2 event MUST break verification
-        db.execute(update(AuditEvent).where(AuditEvent.id == ev2.id).values(actor_id="mallory"))
+        # (use another REAL user id so PG's FK still passes but the hash must fail)
+        other = User(org_id=org.id, email="mallory@test.local", password_hash=hash_password("mallory-pass-1"), role="read_only")
+        db.add(other); db.commit()
+        db.execute(update(AuditEvent).where(AuditEvent.id == ev2.id).values(actor_id=other.id))
         db.commit()
         res2 = verify_chain(db, org_id)
         assert res2["ok"] is False and "seq 2" in res2["reason"], res2
