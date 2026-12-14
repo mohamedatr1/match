@@ -43,7 +43,7 @@ Severity: **C**ritical / **H**igh / **M**edium / **L**ow.
 
 ## Persistence / background processing
 
-12. **[H] `async_mode` used in-process BackgroundTasks** — a process restart loses queued runs; no
+12. **[H] (RESOLVED in Addendum #2) `async_mode` used in-process BackgroundTasks** — a process restart loses queued runs; no
     durable job record, lease, retry, or dead-letter. No standalone worker command.
 13. **[M] Audit seq generation** relied on max+1 with a Postgres advisory lock but no DB uniqueness on
     `(org_id, seq)`; SQLite concurrent writers could collide without retry.

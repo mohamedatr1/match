@@ -325,7 +325,7 @@ Severity: **C**ritical / **H**igh / **M**edium / **L**ow.
 
 ## Persistence / background processing
 
-12. **[H] `async_mode` used in-process BackgroundTasks** — a process restart loses queued runs; no
+12. **[H] (RESOLVED in Addendum #2) `async_mode` used in-process BackgroundTasks** — a process restart loses queued runs; no
     durable job record, lease, retry, or dead-letter. No standalone worker command.
 13. **[M] Audit seq generation** relied on max+1 with a Postgres advisory lock but no DB uniqueness on
     `(org_id, seq)`; SQLite concurrent writers could collide without retry.
@@ -870,11 +870,11 @@ owner, admin, import_operator, reconciliation_operator, reviewer, approver, audi
 | 5 | Deterministic engine + rule versioning | ✅ Done (1:1, fee, unique-amount suggestion) |
 | 6 | Partial/grouped settlement, refunds/reversals, exceptions | ✅ Done (bounded subset-sum, human-confirm grouped) |
 | 7 | Human review, approvals (maker–checker), adjustments, audit chain | ✅ Done |
-| 8 | API + background processing | ⚠️ API done; runs are synchronous/bounded (no worker queue yet — see Known limitations) |
+| 8 | API + background processing | ✅ Done (versioned API; durable PostgreSQL job queue + standalone worker with leases/heartbeats/fencing/retries/dead-letter and per-org quotas; synchronous execution remains the default, `async_mode` enqueues durable jobs with optional Redis wake-up transport — see `FINAL_RELEASE_REPORT.md` Addenda #2–#4) |
 | 9 | Web application | ✅ Done (React/TS, real API data, all 17 areas as sections; Haze-style theme) |
 | 10 | Reports, exports, metrics | ✅ Done (overview per-currency totals; formula-safe CSV export; real-data charts) |
 | 11 | Security hardening, adversarial + concurrency tests, perf | ✅ Cookie+CSRF auth, token revocation, login throttling, security headers, audit advisory lock + unique seq, prod-secret fail-fast (all tested); perf measured |
-| 12 | E2E verification, backup/restore, final review | ✅ API E2E + live HTTP E2E 25/25 + Playwright browser smoke; ✅ real PostgreSQL (67/67, migrations from empty); ✅ backup→restore and WAL PITR drills executed clean; ✅ GitHub Actions green |
+| 12 | E2E verification, backup/restore, final review | ✅ API E2E + live HTTP E2E 25/25 + Playwright browser smoke; ✅ real PostgreSQL (87/87, migrations from empty); ✅ backup→restore and WAL PITR drills executed clean; ✅ GitHub Actions green |
 
 ## Verification evidence (this machine, 2026-12-12)
 
