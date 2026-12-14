@@ -284,6 +284,52 @@ def test_worker_lease_reclaim_and_org_limit(client, owner):
             break
 
 
+def test_audit_hash_v2_binds_attribution_and_v1_legacy_verifies():
+    """v2 hash covers actor_id + correlation_id (tampering either breaks the
+    chain); pre-v2 (v1) events still verify under the legacy scheme."""
+    import sys, os
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+    from app.audit import _hash_v1, _hash_v2, append_audit, verify_chain
+    from app.database import Base, SessionLocal, engine
+    from app.models import AuditEvent, Organization
+    from sqlalchemy import select, update
+    Base.metadata.create_all(bind=engine)
+    db = SessionLocal()
+    org = Organization(name="Audit Hash v2 Co")
+    db.add(org); db.commit(); org_id = org.id; user_id = "actor-123"
+    try:
+        # simulate a pre-v2 legacy event written with the v1 scheme
+        ev1 = AuditEvent(org_id=org_id, seq=1, actor_id=user_id, actor_label="legacy@x",
+                         action="legacy.write", entity_type="t", entity_id="1", reason="",
+                         correlation_id="corr-legacy", prev_hash="0" * 64, event_hash="", payload={})
+        db.add(ev1); db.flush()
+        from app.audit import _canon_ts
+        ev1.event_hash = _hash_v1(ev1.prev_hash, org_id, 1, "legacy@x", "legacy.write", "t", "1", "", {}, _canon_ts(ev1.created_at))
+        db.commit()
+        # new event must be v2
+        ev2 = append_audit(db, org_id, user_id, "user@x", "test.v2", "t", "2", correlation_id="corr-v2")
+        db.commit()
+        v2 = _hash_v2(ev2.prev_hash, org_id, ev2.seq, user_id, "user@x", "corr-v2", "test.v2", "t", "2", "", {}, _canon_ts(ev2.created_at))
+        assert ev2.event_hash == v2
+        res = verify_chain(db, org_id)
+        assert res["ok"] is True and res["hash_versions"] == {"v1_legacy": 1, "v2": 1}, res
+
+        # tampering actor_id on the v2 event MUST break verification
+        db.execute(update(AuditEvent).where(AuditEvent.id == ev2.id).values(actor_id="mallory"))
+        db.commit()
+        res2 = verify_chain(db, org_id)
+        assert res2["ok"] is False and "seq 2" in res2["reason"], res2
+        db.execute(update(AuditEvent).where(AuditEvent.id == ev2.id).values(actor_id=user_id))
+        db.commit()
+        # tampering correlation_id likewise
+        db.execute(update(AuditEvent).where(AuditEvent.id == ev2.id).values(correlation_id="forged"))
+        db.commit()
+        res3 = verify_chain(db, org_id)
+        assert res3["ok"] is False, res3
+    finally:
+        db.close()
+
+
 # ---------- §9 audit concurrency / deletion ----------
 def test_audit_concurrent_appends_and_deletion_detection():
     import sys, os, threading

@@ -17,4 +17,4 @@
 | Resource exhaustion | File/row/column/cell caps; bounded candidate/group search with truncation flag | importer limits; engine caps; perf probe |
 | SSRF | No remote-fetch import feature exists ⇒ surface absent | design |
 
-Out of scope for this build: live bank/provider connectors (require genuine credentials/docs), SSO, and legally-immutable audit anchoring (documented limitation).
+Out of scope for this build: live bank/provider connectors (require genuine credentials/docs) and legally-immutable audit anchoring (documented limitation; append-only anchor log implemented). **SSO is implemented** (OIDC authorization-code flow with RS256/JWKS verification, `SSO_*` env; verified end-to-end against a local signing IdP in tests — registering a real tenant remains an operator step, see `REMAINING_RISKS.md`). Cookie sessions are HttpOnly + CSRF double-submit; DB-backed login throttling is in place (supersedes the older bearer-only note above).

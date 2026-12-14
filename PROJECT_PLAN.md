@@ -17,7 +17,7 @@
 
 ## Verification evidence (this machine, 2026-12-12)
 
-- `python -m pytest backend/tests -q` → **67 passed** (SQLite); `python scripts/pg_verify.py` → **67 passed on real PostgreSQL** (embedded pgserver, alembic from empty) + PG perf; GitHub Actions green (PG + Redis services)
+- `python -m pytest backend/tests -q` → **87 passed** (SQLite); `python scripts/pg_verify.py` → **87 passed on real PostgreSQL** (embedded pgserver, alembic from empty) + PG perf; GitHub Actions green (PG + Redis services)
 - `alembic upgrade head` from empty DB → 23 tables created
 - `python -m app.seed` → synthetic demo runs end-to-end (6/5/2 rows; residual −9.00 USD explained by fees)
 - `npm run build` (frontend) → passes (tsc + vite)

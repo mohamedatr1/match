@@ -1,7 +1,7 @@
 # FINAL_FINANCIAL_RELEASE_REPORT.md — consolidated release verdicts (latest evidence)
 
 Date: 2026-12-13 · Supersedes release-decision wording in earlier reports. One evidence set:
-**86 tests** (SQLite + real PostgreSQL via `pg_verify.py`), GitHub Actions green incl. real
+**87 tests** (SQLite + real PostgreSQL via `pg_verify.py`), GitHub Actions green incl. real
 PostgreSQL + Redis services, real-Redis queue tests, WAL PITR drill, backup→restore drill,
 browser smoke, live HTTP E2E, load/race probe, multi-worker soak. See `FINAL_RELEASE_REPORT.md`
 Addenda #1–#4 for the full defect/fix history.
@@ -49,7 +49,7 @@ certification is claimed.
 | Legacy migration (controlled, dry-run, idempotent; no unsafe fallback) | VERIFIED |
 | Worker fencing + stale-write rejection | VERIFIED |
 | Redis/DB claim parity, atomic org quotas, delayed requeue (no early execution) | VERIFIED |
-| PostgreSQL integration (86 tests) | VERIFIED |
+| PostgreSQL integration (87 tests) | VERIFIED |
 | Real Redis integration | VERIFIED |
 | Backup → restore (pg_dump drill) | VERIFIED |
 | WAL point-in-time recovery drill | VERIFIED |
