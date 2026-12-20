@@ -2,10 +2,104 @@
 column), French date/separator formats, invoice/facture type aliases, and
 invoice(payment) <-> bank_credit matching compatibility."""
 import uuid
+from pathlib import Path
 
-from conftest import commit_import, setup_account_profile, upload_csv
+from conftest import commit_import, make_user, setup_account_profile, upload_csv
 
 HEADER = "reference,amount,currency,type,date,fee,related_ref\n"
+SAMPLES = Path(__file__).resolve().parents[2] / "samples"
+
+
+def test_facture_demo_scenario_end_to_end(client, owner):
+    """The exact pair shipped for the demo (samples/demo_factures_clients.csv +
+    samples/demo_releve_bancaire.csv) with the documented DZD profiles."""
+    sfx = _suffix()
+    fact_cfg = {
+        "column_mapping": {"external_reference": "N° Facture", "amount": "Montant TTC",
+                           "transaction_type": "Type", "transaction_date": "Date facture",
+                           "related_reference": "Réf. liée"},
+        "date_format": "%d/%m/%Y", "decimal_separator": ",", "thousands_separator": " ",
+        "sign_convention": "SIGNED_AS_PROVIDED", "default_currency": "DZD",
+        "csv_delimiter": ";", "encoding": "utf-8",
+        "required_columns": ["external_reference", "amount", "transaction_date"],
+    }
+    bank_cfg = {
+        "column_mapping": {"external_reference": "Référence", "amount": "Montant",
+                           "transaction_type": "Type", "transaction_date": "Date opération",
+                           "fee_amount": "Frais", "related_reference": "Réf. liée"},
+        "date_format": "%d/%m/%Y", "decimal_separator": ",", "thousands_separator": " ",
+        "sign_convention": "CREDIT_POSITIVE", "default_currency": "DZD",
+        "csv_delimiter": ";", "encoding": "utf-8",
+        "required_columns": ["external_reference", "amount", "transaction_date"],
+    }
+    H = owner["headers"]
+    ids = {}
+    for key, acct_name, cfg, fname in [
+        ("fact", f"Factures clients {sfx}", fact_cfg, "demo_factures_clients.csv"),
+        ("bank", f"Banque {sfx}", bank_cfg, "demo_releve_bancaire.csv"),
+    ]:
+        acct = client.post("/api/v1/accounts", json={"name": acct_name}, headers=H).json()["id"]
+        prof = client.post("/api/v1/import-profiles", json={"account_id": acct, "name": f"{acct_name} CSV",
+                                                            "version": 1, "config": cfg}, headers=H)
+        assert prof.status_code == 201, prof.text
+        data = (SAMPLES / fname).read_bytes()
+        up = client.post("/api/v1/imports", headers=H, data={"profile_id": prof.json()["id"], "account_id": acct},
+                         files={"file": (fname, data, "text/csv")})
+        assert up.status_code == 201, up.text
+        assert up.json()["valid_rows"] == up.json()["total_rows"], up.json()
+        assert up.json()["invalid_rows"] == 0
+        ids[key] = up.json()["id"]
+        commit_import(client, owner, ids[key])
+    rule = client.post("/api/v1/rules", json={"name": f"facture-demo-{sfx}", "version": 1, "config": {}}, headers=H).json()
+    run = client.post("/api/v1/runs", json={"rule_id": rule["id"], "left_batch_ids": [ids["fact"]],
+                                            "right_batch_ids": [ids["bank"]]}, headers=H)
+    assert run.status_code == 201, run.text
+    run = run.json()
+    ct = run["control_totals"]
+    assert ct["left_totals_by_currency"] == {"DZD": "33270.25"}
+    assert ct["right_totals_by_currency"] == {"DZD": "24695.75"}
+    assert ct["residual_by_currency"] == {"DZD": "8574.50"}
+    assert (ct["confirmed_left_count"], ct["confirmed_right_count"]) == (1, 1)
+    assert (ct["pending_left_count"], ct["pending_right_count"]) == (6, 6)
+    assert (ct["ambiguous_left_count"], ct["ambiguous_right_count"]) == (1, 2)
+    assert (ct["unmatched_left_count"], ct["unmatched_right_count"]) == (3, 1)
+    ms = client.get(f"/api/v1/runs/{run['id']}/matches?size=500", headers=H).json()["items"]
+    classes = {(m["classification"], m["status"]) for m in ms}
+    assert ("EXACT_1_1", "CONFIRMED") in classes
+    for cls in ("FEE_ADJUSTED", "SUGGESTED_UNIQUE_AMOUNT", "PARTIAL_SETTLEMENT_1_N",
+                "AGGREGATED_SETTLEMENT_N_1", "REFUND_LINKED"):
+        assert (cls, "SUGGESTED") in classes, (cls, classes)
+    assert ("AMBIGUOUS", "AMBIGUOUS") in classes
+    exc_types = sorted(e["type"] for e in client.get(f"/api/v1/runs/{run['id']}/exceptions?size=500", headers=H).json()["items"])
+    assert exc_types.count("UNMATCHED_LEFT") == 3 and exc_types.count("UNMATCHED_RIGHT") == 1
+    assert "AMBIGUOUS_MATCH" in exc_types and "AMOUNT_DISCREPANCY" in exc_types
+    # reviewer confirms every suggestion; ambiguous needs an explicit single selection
+    reviewer = make_user(client, owner, f"fd-rev-{sfx}@test.local", "reviewer")
+    RH = reviewer["headers"]
+    for m in ms:
+        if m["status"] == "SUGGESTED":
+            rr = client.post(f"/api/v1/matches/{m['id']}/confirm", json={"reason": "facture demo"}, headers=RH)
+            assert rr.status_code == 200, (m["classification"], rr.text)
+        elif m["status"] == "AMBIGUOUS":
+            assert client.post(f"/api/v1/matches/{m['id']}/confirm", json={}, headers=RH).status_code == 422
+            left_id = [x["transaction_id"] for x in m["members"] if x["side"] == "left"][0]
+            right_id = [x["transaction_id"] for x in m["members"] if x["side"] == "right"][0]
+            ok = client.post(f"/api/v1/matches/{m['id']}/confirm",
+                             json={"selected_left_ids": [left_id], "selected_right_ids": [right_id],
+                                   "reason": "selected first transfer"}, headers=RH)
+            assert ok.status_code == 200, ok.text
+    ct2 = client.get(f"/api/v1/runs/{run['id']}", headers=H).json()["control_totals"]
+    assert (ct2["confirmed_left_count"], ct2["confirmed_right_count"]) == (8, 8)
+    assert ct2["pending_left_count"] == 0 and ct2["pending_right_count"] == 0
+    assert (ct2["ambiguous_left_count"], ct2["ambiguous_right_count"]) == (0, 1)
+    assert (ct2["unmatched_left_count"], ct2["unmatched_right_count"]) == (3, 1)
+    assert ct2["confirmed_left_amounts_by_currency"] == {"DZD": "28770.75"}
+    assert ct2["confirmed_right_amounts_by_currency"] == {"DZD": "22340.75"}
+    # conservation invariant
+    for side in ("left", "right"):
+        total = (ct2[f"confirmed_{side}_count"] + ct2[f"pending_{side}_count"] +
+                 ct2[f"ambiguous_{side}_count"] + ct2[f"unmatched_{side}_count"])
+        assert total == ct2[f"{side}_count"]
 
 
 def _suffix():

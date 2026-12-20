@@ -402,7 +402,7 @@ function Sources({ fail, ok }: any) {
   const [profAcct, setProfAcct] = useState(""); const [profName, setProfName] = useState("");
   const [profVersion, setProfVersion] = useState("1");
   const [signConv, setSignConv] = useState("SIGNED_AS_PROVIDED");
-  const [defaultCurrency, setDefaultCurrency] = useState("USD");
+  const [defaultCurrency, setDefaultCurrency] = useState("DZD");
   const [dateFormat, setDateFormat] = useState("%Y-%m-%d");
   const [decSep, setDecSep] = useState("."); const [thouSep, setThouSep] = useState(",");
   const [csvDelim, setCsvDelim] = useState(","); const [encoding, setEncoding] = useState("utf-8");
@@ -499,7 +499,7 @@ function Sources({ fail, ok }: any) {
               <div><label className="fl" htmlFor="ts">Thousands</label><select id="ts" value={thouSep} onChange={(e) => setThouSep(e.target.value)}>
                 <option value=",">,</option><option value=".">.</option><option value=" ">space</option><option value="(none)">(none)</option></select></div>
               <div><label className="fl" htmlFor="dc">Default currency</label>
-                <input id="dc" value={defaultCurrency} onChange={(e) => setDefaultCurrency(e.target.value.toUpperCase())} style={{ width: 70 }} placeholder="USD" /></div>
+                <input id="dc" value={defaultCurrency} onChange={(e) => setDefaultCurrency(e.target.value.toUpperCase())} style={{ width: 70 }} placeholder="DZD" /></div>
             </div>
             <div className="row" style={{ marginTop: 10 }}>
               <div><label className="fl" htmlFor="cd">CSV delimiter</label>
@@ -754,7 +754,7 @@ function Exceptions({ fail, ok }: any) {
 }
 
 function Approvals({ fail, ok }: any) {
-  const [items, setItems] = useState<any[]>([]); const [amount, setAmount] = useState(""); const [currency, setCurrency] = useState("USD"); const [reason, setReason] = useState("");
+  const [items, setItems] = useState<any[]>([]); const [amount, setAmount] = useState(""); const [currency, setCurrency] = useState("DZD"); const [reason, setReason] = useState("");
   const load = async () => { const r = await loadOrFail(fail, () => api.get("/api/v1/adjustments")); if (r) setItems(r); };
   useEffect(() => { load(); }, []); // eslint-disable-line
   return (<>

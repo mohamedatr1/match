@@ -8,7 +8,7 @@ Two ready-to-import files in `samples/`:
 | `demo_releve_bancaire.csv` | 10 | Bank statement lines that settle (or don't) those invoices |
 
 Both files are **UTF-8 (with BOM)**, delimiter `;`, dates `dd/mm/yyyy`, decimals with comma,
-thousands separator = space, and **no currency column** (use default currency `MAD`).
+thousands separator = space, and **no currency column** (use default currency `DZD`).
 
 ## 1. Create a clean workspace
 Open http://127.0.0.1:3105 → **Register** → name it whatever you like (e.g. "Démo Factures").
@@ -24,7 +24,7 @@ labelled SYNTHETIC DEMO DATA.)
 ## 3. Create the two import profiles
 **Profile A — Factures clients CSV** (account: Factures clients)
 - Sign convention: `SIGNED_AS_PROVIDED`
-- Default currency: `MAD`
+- Default currency: `DZD`
 - Date format: `%d/%m/%Y` · Decimal: `,` · Thousands: `space` · CSV delimiter: `;` · Encoding: `UTF-8`
 - Column mapping:
   - external reference → `N° Facture`
@@ -37,7 +37,7 @@ labelled SYNTHETIC DEMO DATA.)
 
 **Profile B — Relevé bancaire CSV** (account: Banque)
 - Sign convention: `CREDIT_POSITIVE`
-- Default currency: `MAD`
+- Default currency: `DZD`
 - Date format: `%d/%m/%Y` · Decimal: `,` · Thousands: `space` · CSV delimiter: `;` · Encoding: `UTF-8`
 - Column mapping:
   - external reference → `Référence`
@@ -58,7 +58,7 @@ then **Commit valid rows**. Do it for both files (order doesn't matter).
 **Runs & Matches** → Left = Factures clients batch, Right = Banque batch → **Run reconciliation**.
 
 ## 6. Expected result (check this before the video)
-Left **33 270,25 MAD** (11 rows) · Right **24 695,75 MAD** (10 rows) · Residual **8 574,50 MAD** (exact)
+Left **33 270,25 DZD** (11 rows) · Right **24 695,75 DZD** (10 rows) · Residual **8 574,50 DZD** (exact)
 
 | Group | Classification | Expected status | Equation |
 |---|---|---|---|
@@ -82,7 +82,7 @@ FAC-2026-004), `UNMATCHED_LEFT` ×3 (AV-2026-001 −4 250,50 ; FAC-2026-008 7 50
    Tick the source row + **one** bank row → Confirm → 200. The other 2 400,00 alternative
    stays AMBIGUOUS (unconsumed), never counted as confirmed.
 4. After all confirmations expected totals: **confirmed 8/8**, ambiguous right **1**, unmatched left **3**,
-   unmatched right **1**. Confirmed left amounts **28 770,75 MAD**; confirmed right **22 340,75 MAD**
+   unmatched right **1**. Confirmed left amounts **28 770,75 DZD**; confirmed right **22 340,75 DZD**
    (includes the −3 200,00 credit note). Conservation: confirmed + pending + ambiguous + unmatched
    = total rows on both sides.
 5. **Exceptions**: resolve the three unmatched-left cases (e.g. "not yet paid / cancelled") — the run

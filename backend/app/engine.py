@@ -484,10 +484,15 @@ def recompute_run_totals(db, run: ReconciliationRun) -> dict:
     """Recompute control totals from PERSISTED allocations + group statuses.
 
     Confirmed = transactions with a MatchAllocation row (explicit, validated
-    selection). Legacy CONFIRMED groups predating allocations fall back to
-    membership. Unselected members of a manually-confirmed AMBIGUOUS group
-    remain AMBIGUOUS (unresolved alternatives), never confirmed."""
+    selection). A CONFIRMED group without allocation rows is legacy-unverified:
+    its members count as pending review (or AMBIGUOUS for ambiguous-origin
+    groups) — never as confirmed — until the controlled migration
+    (app.legacy_migration) proves them. Unselected members of a manually-
+    confirmed AMBIGUOUS group remain AMBIGUOUS (unresolved alternatives)."""
     from .models import MatchGroupMember as _Member
+    # Make pending allocations / status changes visible to the queries below
+    # (session autoflush is not guaranteed after Core-level writes).
+    db.flush()
     left = [t for t in (db.get(NormalizedTransaction, tid) for tid in (run.left_txn_ids or [])) if t]
     right = [t for t in (db.get(NormalizedTransaction, tid) for tid in (run.right_txn_ids or [])) if t]
     groups = db.execute(select(MatchGroup).where(MatchGroup.run_id == run.id)).scalars().all()
