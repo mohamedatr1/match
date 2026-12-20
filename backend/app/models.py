@@ -76,6 +76,7 @@ class FinancialAccount(Base):
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     account_type: Mapped[str] = mapped_column(String(32), default="bank")  # bank|payment_provider|internal|erp
     currency: Mapped[str] = mapped_column(String(3), nullable=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
@@ -101,6 +102,7 @@ class ImportProfile(Base):
     #  date_format, decimal_separator, thousands_separator, sign_convention, required_columns:[...]}
     config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     created_by: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 

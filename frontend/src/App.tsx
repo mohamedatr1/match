@@ -403,6 +403,7 @@ function Sources({ fail, ok }: any) {
   const [editId, setEditId] = useState(""); const [editName, setEditName] = useState("");
   const [editType, setEditType] = useState("bank"); const [editCurrency, setEditCurrency] = useState("");
   const [profAcct, setProfAcct] = useState(""); const [profName, setProfName] = useState("");
+  const [editProfileId, setEditProfileId] = useState("");
   const [profVersion, setProfVersion] = useState("1");
   const [signConv, setSignConv] = useState("SIGNED_AS_PROVIDED");
   const [defaultCurrency, setDefaultCurrency] = useState("DZD");
@@ -419,7 +420,45 @@ function Sources({ fail, ok }: any) {
     const p = await loadOrFail(fail, () => api.get("/api/v1/import-profiles")); if (p) setProfiles(p);
   };
   useEffect(() => { load(); }, []); // eslint-disable-line
-  const createProfile = async (e: React.FormEvent) => {
+  const resetProfileForm = () => {
+    setEditProfileId(""); setProfAcct(""); setProfName(""); setProfVersion("1");
+    setSignConv("SIGNED_AS_PROVIDED"); setDefaultCurrency("DZD"); setDateFormat("%Y-%m-%d");
+    setDecSep("."); setThouSep(","); setCsvDelim(","); setEncoding("utf-8");
+    setMapRef("reference"); setMapAmount("amount"); setMapCurrency("currency"); setMapType("type");
+    setMapDate("date"); setMapFee("fee"); setMapRelated("related_ref"); setMapDirection("direction");
+    setSignMapping("payment=1, settlement=1, refund=-1, reversal=-1, chargeback=-1");
+  };
+  const startEditProfile = (p: any) => {
+    const c = p.config || {}; const m = c.column_mapping || {};
+    setEditProfileId(p.id);
+    setProfAcct(p.account_id || ""); setProfName(p.name || ""); setProfVersion(String(p.version ?? 1));
+    setSignConv(c.sign_convention || "SIGNED_AS_PROVIDED");
+    setDefaultCurrency(c.default_currency || "");
+    setDateFormat(c.date_format || "%Y-%m-%d");
+    setDecSep(c.decimal_separator ?? ".");
+    setThouSep(c.thousands_separator === "" ? "(none)" : (c.thousands_separator ?? ","));
+    setCsvDelim(c.csv_delimiter ?? ","); setEncoding(c.encoding || "utf-8");
+    setMapRef(m.external_reference || ""); setMapAmount(m.amount || ""); setMapCurrency(m.currency || "");
+    setMapType(m.transaction_type || ""); setMapDate(m.transaction_date || "");
+    setMapFee(m.fee_amount || ""); setMapRelated(m.related_reference || ""); setMapDirection(m.direction || "");
+    const sm = c.source_sign_mapping || {};
+    setSignMapping(Object.keys(sm).length
+      ? Object.entries(sm).map(([k, v]) => `${k}=${v}`).join(", ")
+      : "payment=1, settlement=1, refund=-1, reversal=-1, chargeback=-1");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+  const removeProfile = async (p: any) => {
+    if (!window.confirm(`Delete profile "${p.name}" v${p.version}? Existing imported batches are kept.`)) return;
+    const r = await loadOrFail(fail, () => api.del(`/api/v1/import-profiles/${p.id}`));
+    if (r) {
+      ok(r.soft_deleted
+        ? `Profile "${p.name}" deleted (hidden; ${r.referenced_batches} existing batch(es) kept).`
+        : `Profile "${p.name}" deleted.`);
+      if (editProfileId === p.id) resetProfileForm();
+      load();
+    }
+  };
+  const saveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     const mapping: Record<string, string> = {};
     const put = (k: string, v: string) => { if (v.trim()) mapping[k] = v.trim(); };
@@ -449,9 +488,15 @@ function Sources({ fail, ok }: any) {
       }
       cfg.source_sign_mapping = parsed;
     }
-    const r = await loadOrFail(fail, () => api.post("/api/v1/import-profiles",
-      { account_id: profAcct, name: profName, version: Number(profVersion) || 1, config: cfg }));
-    if (r) { ok(`Profile "${r.name}" v${r.version} created.`); load(); }
+    const body = { account_id: profAcct, name: profName, version: Number(profVersion) || 1, config: cfg };
+    const r = await loadOrFail(fail, editProfileId
+      ? () => api.patch(`/api/v1/import-profiles/${editProfileId}`, body)
+      : () => api.post("/api/v1/import-profiles", body));
+    if (r) {
+      ok(editProfileId ? `Profile "${r.name}" v${r.version} updated.` : `Profile "${r.name}" v${r.version} created.`);
+      if (editProfileId) resetProfileForm();
+      load();
+    }
   };
   const startEdit = (a: any) => {
     setEditId(a.id); setEditName(a.name); setEditType(a.account_type || "bank"); setEditCurrency(a.currency || "");
@@ -463,10 +508,11 @@ function Sources({ fail, ok }: any) {
     if (r) { ok(`Account "${r.name}" updated.`); setEditId(""); load(); }
   };
   const removeAccount = async (a: any) => {
-    if (!window.confirm(`Delete account "${a.name}"? This cannot be undone. Accounts with imported batches cannot be deleted.`)) return;
+    if (!window.confirm(`Delete account "${a.name}"? Imported data and audit history are kept, but the account and its profiles are removed from the active lists.`)) return;
     const r = await loadOrFail(fail, () => api.del(`/api/v1/accounts/${a.id}`));
     if (r) {
-      ok(r.deleted_profiles ? `Account "${a.name}" deleted (with ${r.deleted_profiles} unused profile(s)).` : `Account "${a.name}" deleted.`);
+      const extra = r.deleted_profiles ? ` (${r.deleted_profiles} profile(s) removed from the list)` : "";
+      ok(`Account "${a.name}" deleted${extra}.`);
       if (editId === a.id) setEditId("");
       if (profAcct === a.id) setProfAcct("");
       load();
@@ -506,9 +552,9 @@ function Sources({ fail, ok }: any) {
         ))}</tbody></table>
       {accounts.length === 0 && <p className="muted">No accounts yet.</p>}
     </div>
-    <div className="card"><h2 style={{ marginTop: 0 }}>New import profile</h2>
-      <p className="small muted">Column names must match the file headers exactly. Dates, separators and sign convention are part of the profile and never guessed.</p>
-      <form onSubmit={createProfile}>
+    <div className="card"><h2 style={{ marginTop: 0 }}>{editProfileId ? "Edit import profile" : "New import profile"}</h2>
+      <p className="small muted">Column names must match the file headers exactly. Dates, separators and sign convention are part of the profile and never guessed. Saving changes updates the profile in place for future imports.</p>
+      <form onSubmit={saveProfile}>
         <div className="grid2">
           <div>
             <label className="fl" htmlFor="pa">Account</label>
@@ -574,10 +620,16 @@ function Sources({ fail, ok }: any) {
             <p className="small muted">Common types: payment, settlement, payout, bank_credit, bank_debit, refund, reversal, chargeback, fee. Aliases: invoice/facture → payment, avoir/credit_note → refund.</p>
           </div>
         </div>
-        <p style={{ marginTop: 14 }}><button className="primary">Create profile</button></p>
+        <p style={{ marginTop: 14 }}><button className="primary">{editProfileId ? "Save changes" : "Create profile"}</button>
+          {editProfileId && <button type="button" style={{ marginLeft: 8 }} onClick={resetProfileForm}>Cancel edit</button>}</p>
       </form>
-      <table style={{ marginTop: 10 }}><thead><tr><th>Name</th><th>Version</th><th>Config</th></tr></thead><tbody>
-        {profiles.map((p) => <tr key={p.id}><td>{p.name}</td><td>v{p.version}</td><td className="evidence">{cfgSummary(p.config)}</td></tr>)}</tbody></table>
+      <table style={{ marginTop: 10 }}><thead><tr><th>Name</th><th>Version</th><th>Account</th><th>Config</th><th>Actions</th></tr></thead><tbody>
+        {profiles.map((p) => <tr key={p.id}><td>{p.name}</td><td>v{p.version}</td>
+          <td>{accounts.find((a) => a.id === p.account_id)?.name || "—"}</td>
+          <td className="evidence">{cfgSummary(p.config)}</td>
+          <td><div className="row" style={{ gap: 6 }}>
+            <button className="small" type="button" aria-label={`Edit profile ${p.name}`} onClick={() => startEditProfile(p)}>Edit</button>
+            <button className="small" type="button" aria-label={`Delete profile ${p.name}`} onClick={() => removeProfile(p)}>Delete</button></div></td></tr>)}</tbody></table>
       {profiles.length === 0 && <p className="muted">No profiles yet.</p>}
     </div>
   </>);

@@ -207,6 +207,14 @@ def scoped(db, model, org_id, id_value):
     return obj
 
 
+def scoped_active(db, model, org_id, id_value):
+    """Same as scoped(), but treats soft-deleted rows as not found."""
+    obj = scoped(db, model, org_id, id_value)
+    if getattr(obj, "deleted_at", None) is not None:
+        raise HTTPException(404, "not found in your organization")
+    return obj
+
+
 def paginate(q, page: int, size: int):
     total = q.order_by(None).count()
     items = q.offset((page - 1) * size).limit(size).all()
@@ -747,6 +755,15 @@ def _clean_account_name(raw: str | None) -> str:
     return name
 
 
+def _clean_profile_name(raw: str | None) -> str:
+    name = (raw or "").strip()
+    if not name:
+        raise HTTPException(422, "profile name cannot be empty")
+    if len(name) > 200:
+        raise HTTPException(422, "profile name must be at most 200 characters")
+    return name
+
+
 def _clean_account_type(raw: str | None) -> str:
     at = (raw or "").strip().lower()
     if at not in ACCOUNT_TYPES:
@@ -792,7 +809,9 @@ def create_account(body: AccountIn, db: Session = Depends(get_db), user: User = 
 
 @app.get("/api/v1/accounts")
 def list_accounts(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    rows = db.execute(select(FinancialAccount).where(FinancialAccount.org_id == user.org_id)
+    rows = db.execute(select(FinancialAccount)
+                      .where(FinancialAccount.org_id == user.org_id,
+                             FinancialAccount.deleted_at.is_(None))
                       .order_by(FinancialAccount.created_at)).scalars().all()
     return [_account_out(a) for a in rows]
 
@@ -801,7 +820,7 @@ def list_accounts(db: Session = Depends(get_db), user: User = Depends(get_curren
 def update_account(account_id: str, body: AccountUpdateIn, db: Session = Depends(get_db),
                    user: User = Depends(get_current_user)):
     require_role(user, WRITE_ROLES)
-    a = scoped(db, FinancialAccount, user.org_id, account_id)
+    a = scoped_active(db, FinancialAccount, user.org_id, account_id)
     fields = body.model_fields_set
     changes: dict[str, dict] = {}
     if "name" in fields:
@@ -829,15 +848,17 @@ def update_account(account_id: str, body: AccountUpdateIn, db: Session = Depends
 
 @app.delete("/api/v1/accounts/{account_id}")
 def delete_account(account_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    """Delete an account that has no imported data. Accounts referenced by an
-    import batch (staged or committed) or normalized transactions are part of
-    the evidence/audit trail and cannot be deleted — returns 409. Unused
-    profiles and data sources owned by the account are removed with it."""
+    """Delete an account. Unused accounts (no import batches/transactions) are
+    hard-deleted together with their profiles and data sources. Accounts that
+    have imported data are soft-deleted: they and their profiles disappear from
+    active lists and cannot be used for new imports, while batches,
+    transactions and the audit trail are preserved."""
     require_role(user, WRITE_ROLES)
-    a = scoped(db, FinancialAccount, user.org_id, account_id)
-    profile_ids = [p.id for p in db.execute(
+    a = scoped_active(db, FinancialAccount, user.org_id, account_id)
+    profiles = db.execute(
         select(ImportProfile).where(ImportProfile.org_id == user.org_id,
-                                    ImportProfile.account_id == a.id)).scalars().all()]
+                                    ImportProfile.account_id == a.id)).scalars().all()
+    profile_ids = [p.id for p in profiles]
     src_ids = [s.id for s in db.execute(
         select(DataSource).where(DataSource.org_id == user.org_id,
                                  DataSource.account_id == a.id)).scalars().all()]
@@ -852,23 +873,35 @@ def delete_account(account_id: str, db: Session = Depends(get_db), user: User = 
     txn_count = int(db.execute(select(func.count()).select_from(NormalizedTransaction).where(
         NormalizedTransaction.org_id == user.org_id,
         NormalizedTransaction.account_id == a.id)).scalar() or 0)
-    if batch_count or txn_count:
-        raise HTTPException(409, f"cannot delete account '{a.name}': referenced by {batch_count} import "
-                                 f"batch(es) and {txn_count} transaction(s); accounts with imported data "
-                                 f"are kept for audit/evidence integrity")
     snapshot = _account_out(a)
-    if profile_ids:
-        db.execute(sa_delete(ImportProfile).where(ImportProfile.org_id == user.org_id,
-                                                  ImportProfile.id.in_(profile_ids)))
     if src_ids:
         db.execute(sa_delete(DataSource).where(DataSource.org_id == user.org_id,
                                                DataSource.id.in_(src_ids)))
+    if batch_count or txn_count:
+        now_utc = datetime.now(timezone.utc)
+        a.deleted_at = now_utc
+        hidden_profiles = 0
+        for p in profiles:
+            if p.deleted_at is None:
+                p.deleted_at = now_utc
+                hidden_profiles += 1
+        append_audit(db, user.org_id, user.id, user.email, "account.deleted", "financial_account", account_id,
+                     payload={"account": snapshot, "soft_deleted": True,
+                              "referenced_batches": batch_count, "referenced_transactions": txn_count,
+                              "deleted_profiles": hidden_profiles, "deleted_sources": len(src_ids)})
+        db.commit()
+        return {"deleted": True, "id": account_id, "soft_deleted": True,
+                "deleted_profiles": hidden_profiles, "referenced_batches": batch_count}
+    if profile_ids:
+        db.execute(sa_delete(ImportProfile).where(ImportProfile.org_id == user.org_id,
+                                                  ImportProfile.id.in_(profile_ids)))
     db.delete(a)
     append_audit(db, user.org_id, user.id, user.email, "account.deleted", "financial_account", account_id,
-                 payload={"account": snapshot, "deleted_profiles": len(profile_ids),
-                          "deleted_sources": len(src_ids)})
+                 payload={"account": snapshot, "soft_deleted": False,
+                          "deleted_profiles": len(profile_ids), "deleted_sources": len(src_ids)})
     db.commit()
-    return {"deleted": True, "id": account_id, "deleted_profiles": len(profile_ids)}
+    return {"deleted": True, "id": account_id, "soft_deleted": False,
+            "deleted_profiles": len(profile_ids), "referenced_batches": 0}
 
 
 class SourceIn(BaseModel):
@@ -880,7 +913,7 @@ class SourceIn(BaseModel):
 @app.post("/api/v1/data-sources", status_code=201)
 def create_source(body: SourceIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     require_role(user, WRITE_ROLES)
-    scoped(db, FinancialAccount, user.org_id, body.account_id)
+    scoped_active(db, FinancialAccount, user.org_id, body.account_id)
     s = DataSource(org_id=user.org_id, account_id=body.account_id, name=body.name, kind=body.kind)
     db.add(s); db.flush(); db.commit()
     return {"id": s.id, "name": s.name, "account_id": s.account_id, "kind": s.kind}
@@ -892,23 +925,22 @@ def list_sources(db: Session = Depends(get_db), user: User = Depends(get_current
     return [{"id": s.id, "name": s.name, "account_id": s.account_id, "kind": s.kind} for s in rows]
 
 
-class ProfileIn(BaseModel):
-    account_id: str
-    name: str
-    version: int = 1
-    config: dict
+def _profile_out(p: ImportProfile) -> dict:
+    return {"id": p.id, "name": p.name, "version": p.version, "account_id": p.account_id, "config": p.config}
 
 
-@app.post("/api/v1/import-profiles", status_code=201)
-def create_profile(body: ProfileIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    require_role(user, WRITE_ROLES)
-    scoped(db, FinancialAccount, user.org_id, body.account_id)
-    cfg = body.config or {}
-    mapping = cfg.get("column_mapping", {})
+def _prepare_profile_config(cfg: dict) -> dict:
+    cfg = dict(cfg or {})
+    mapping = cfg.get("column_mapping") or {}
+    if not isinstance(mapping, dict):
+        raise HTTPException(422, "column_mapping must be an object")
+    cfg["column_mapping"] = mapping
     from .financial import CURRENCY_RE as _CURRENCY_RE
     default_currency = str(cfg.get("default_currency") or "").strip().upper()
     if default_currency and not _CURRENCY_RE.match(default_currency):
         raise HTTPException(422, f"invalid default_currency {default_currency!r}")
+    if default_currency:
+        cfg["default_currency"] = default_currency
     required_logical = ["external_reference", "amount", "transaction_date"]
     if not default_currency:
         required_logical.append("currency")
@@ -917,19 +949,42 @@ def create_profile(body: ProfileIn, db: Session = Depends(get_db), user: User = 
             raise HTTPException(422, f"column_mapping missing {logical}"
                                        + ("" if logical != "currency" else " (or set default_currency)"))
     if default_currency and not mapping.get("currency"):
-        cfg["default_currency"] = default_currency
         cfg["required_columns"] = ["external_reference", "amount", "transaction_date"]
     from .importer import SUPPORTED_SIGN_CONVENTIONS as _SSC
     convention = str(cfg.get("sign_convention") or "SIGNED_AS_PROVIDED").upper()
     if convention not in _SSC:
         raise HTTPException(422, f"unsupported sign_convention {convention!r}; supported: {sorted(_SSC)}")
+    cfg["sign_convention"] = convention
     if convention == "ABSOLUTE_WITH_DIRECTION" and not cfg.get("direction_field") and "direction" not in mapping:
         raise HTTPException(422, "ABSOLUTE_WITH_DIRECTION requires direction_field (or a 'direction' column_mapping)")
     if convention == "SOURCE_SPECIFIC_MAPPING":
         m = cfg.get("source_sign_mapping") or {}
         if not isinstance(m, dict) or not m or any(v not in (1, -1, "1", "-1", "+1") for v in m.values()):
             raise HTTPException(422, "SOURCE_SPECIFIC_MAPPING requires source_sign_mapping {type: ±1}")
-    p = ImportProfile(org_id=user.org_id, account_id=body.account_id, name=body.name,
+    return cfg
+
+
+class ProfileIn(BaseModel):
+    account_id: str
+    name: str
+    version: int = 1
+    config: dict
+
+
+class ProfileUpdateIn(BaseModel):
+    account_id: str | None = None
+    name: str | None = None
+    version: int | None = None
+    config: dict | None = None
+
+
+@app.post("/api/v1/import-profiles", status_code=201)
+def create_profile(body: ProfileIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_role(user, WRITE_ROLES)
+    scoped_active(db, FinancialAccount, user.org_id, body.account_id)
+    name = _clean_profile_name(body.name)
+    cfg = _prepare_profile_config(body.config or {})
+    p = ImportProfile(org_id=user.org_id, account_id=body.account_id, name=name,
                       version=body.version, config=cfg, created_by=user.id)
     db.add(p)
     try:
@@ -937,15 +992,85 @@ def create_profile(body: ProfileIn, db: Session = Depends(get_db), user: User = 
     except Exception:
         db.rollback(); raise HTTPException(409, "profile name+version already exists")
     append_audit(db, user.org_id, user.id, user.email, "import_profile.created", "import_profile", p.id,
-                 payload={"name": body.name, "version": body.version})
+                 payload={"name": name, "version": body.version})
     db.commit()
-    return {"id": p.id, "name": p.name, "version": p.version, "config": p.config}
+    return _profile_out(p)
+
+
+@app.patch("/api/v1/import-profiles/{profile_id}")
+def update_profile(profile_id: str, body: ProfileUpdateIn, db: Session = Depends(get_db),
+                   user: User = Depends(get_current_user)):
+    require_role(user, WRITE_ROLES)
+    p = scoped_active(db, ImportProfile, user.org_id, profile_id)
+    fields = body.model_fields_set
+    changes: dict[str, dict] = {}
+    if "account_id" in fields:
+        if not body.account_id:
+            raise HTTPException(422, "account_id cannot be empty")
+        scoped_active(db, FinancialAccount, user.org_id, body.account_id)
+        if body.account_id != p.account_id:
+            changes["account_id"] = {"from": p.account_id, "to": body.account_id}
+            p.account_id = body.account_id
+    if "name" in fields:
+        name = _clean_profile_name(body.name)
+        if name != p.name:
+            changes["name"] = {"from": p.name, "to": name}
+            p.name = name
+    if "version" in fields:
+        if body.version is None or body.version < 1:
+            raise HTTPException(422, "version must be >= 1")
+        if body.version != p.version:
+            changes["version"] = {"from": p.version, "to": body.version}
+            p.version = body.version
+    if "config" in fields:
+        if body.config is None:
+            raise HTTPException(422, "config cannot be null")
+        cfg = _prepare_profile_config(body.config)
+        if cfg != (p.config or {}):
+            changes["config"] = {"from": p.config or {}, "to": cfg}
+            p.config = cfg
+    if changes:
+        try:
+            db.flush()
+        except Exception:
+            db.rollback(); raise HTTPException(409, "profile name+version already exists")
+        append_audit(db, user.org_id, user.id, user.email, "import_profile.updated", "import_profile", p.id,
+                     payload={"changes": changes})
+        db.commit()
+        db.refresh(p)
+    return _profile_out(p)
+
+
+@app.delete("/api/v1/import-profiles/{profile_id}")
+def delete_profile(profile_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Delete an import profile. Profiles referenced by existing batches are
+    soft-deleted (hidden from active lists, new imports rejected); unused
+    profiles are hard-deleted."""
+    require_role(user, WRITE_ROLES)
+    p = scoped_active(db, ImportProfile, user.org_id, profile_id)
+    batch_count = int(db.execute(select(func.count()).select_from(ImportBatch).where(
+        ImportBatch.org_id == user.org_id, ImportBatch.profile_id == p.id)).scalar() or 0)
+    snapshot = _profile_out(p)
+    if batch_count:
+        p.deleted_at = datetime.now(timezone.utc)
+        append_audit(db, user.org_id, user.id, user.email, "import_profile.deleted", "import_profile", p.id,
+                     payload={"profile": snapshot, "soft_deleted": True, "referenced_batches": batch_count})
+        db.commit()
+        return {"deleted": True, "id": p.id, "soft_deleted": True, "referenced_batches": batch_count}
+    append_audit(db, user.org_id, user.id, user.email, "import_profile.deleted", "import_profile", p.id,
+                 payload={"profile": snapshot, "soft_deleted": False, "referenced_batches": 0})
+    db.delete(p)
+    db.commit()
+    return {"deleted": True, "id": profile_id, "soft_deleted": False, "referenced_batches": 0}
 
 
 @app.get("/api/v1/import-profiles")
 def list_profiles(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    rows = db.execute(select(ImportProfile).where(ImportProfile.org_id == user.org_id).order_by(ImportProfile.created_at)).scalars().all()
-    return [{"id": p.id, "name": p.name, "version": p.version, "account_id": p.account_id, "config": p.config} for p in rows]
+    rows = db.execute(select(ImportProfile)
+                      .where(ImportProfile.org_id == user.org_id,
+                             ImportProfile.deleted_at.is_(None))
+                      .order_by(ImportProfile.created_at)).scalars().all()
+    return [_profile_out(p) for p in rows]
 
 
 # ---------- imports ----------
@@ -954,8 +1079,8 @@ async def create_import(profile_id: str = Form(...), account_id: str = Form(...)
                         file: UploadFile = File(...),
                         db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     require_role(user, WRITE_ROLES)
-    profile = scoped(db, ImportProfile, user.org_id, profile_id)
-    scoped(db, FinancialAccount, user.org_id, account_id)
+    profile = scoped_active(db, ImportProfile, user.org_id, profile_id)
+    scoped_active(db, FinancialAccount, user.org_id, account_id)
     data = await file.read()
     pcfg = profile.config or {}
     encoding = pcfg.get("encoding") or "utf-8"
