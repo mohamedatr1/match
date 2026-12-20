@@ -1912,9 +1912,17 @@ def list_anchors(db: Session = Depends(get_db), user: User = Depends(get_current
 
 
 # ---------- reports & exports ----------
+_NEG_NUMBER_RE = re.compile(r"^-\d[\d.,]*$")
+
+
 def safe_csv_cell(v) -> str:
+    """Neutralize spreadsheet formula injection while leaving purely negative
+    numeric values (e.g. -120.00, -3200.00) untouched so Excel SUM() works."""
     s = "" if v is None else str(v)
-    if s.lstrip(" \t").startswith(("=", "+", "-", "@", "\t", "\r")):
+    stripped = s.lstrip(" \t")
+    if stripped.startswith("-") and _NEG_NUMBER_RE.match(stripped):
+        return s
+    if stripped.startswith(("=", "+", "-", "@", "\t", "\r")):
         return "'" + s
     return s
 
@@ -1958,22 +1966,28 @@ def export_run(run_id: str, db: Session = Depends(get_db), user: User = Depends(
     require_role(user, WRITE_ROLES | DECIDE_ROLES | {"auditor"})
     _run_or_404(db, user.org_id, run_id)
     groups = db.execute(select(MatchGroup).where(MatchGroup.run_id == run_id)).scalars().all()
+    excs = db.execute(select(ExceptionCase).where(ExceptionCase.run_id == run_id)).scalars().all()
     buf = io.StringIO()
     import csv as _csv
     w = _csv.writer(buf, lineterminator="\n")
-    w.writerow(["group_id", "classification", "status", "currency", "left_total", "right_total", "fee_total", "evidence"])
+    # One consistent table for Excel analysis: record_type distinguishes rows
+    # (GROUP / EXCEPTION); evidence is serialized as standard JSON (null/true).
+    w.writerow(["record_type", "record_id", "group_id", "exception_id", "classification",
+                "exception_type", "severity", "status", "currency", "left_total", "right_total",
+                "fee_total", "amount", "evidence"])
     for g in groups:
-        w.writerow([safe_csv_cell(g.id), safe_csv_cell(g.classification), safe_csv_cell(g.status),
+        w.writerow([safe_csv_cell("GROUP"), safe_csv_cell(g.id), safe_csv_cell(g.id), "",
+                    safe_csv_cell(g.classification), "", "", safe_csv_cell(g.status),
                     safe_csv_cell(g.currency), safe_csv_cell(money_str(g.left_total, g.currency)),
-                    safe_csv_cell(money_str(g.right_total, g.currency)), safe_csv_cell(money_str(g.fee_total, g.currency)),
-                    safe_csv_cell(str(g.evidence))])
-    excs = db.execute(select(ExceptionCase).where(ExceptionCase.run_id == run_id)).scalars().all()
-    w.writerow([])
-    w.writerow(["exception_id", "type", "severity", "status", "currency", "amount", "evidence"])
+                    safe_csv_cell(money_str(g.right_total, g.currency)),
+                    safe_csv_cell(money_str(g.fee_total, g.currency)), "",
+                    safe_csv_cell(json.dumps(g.evidence or {}, ensure_ascii=False, sort_keys=True))])
     for e in excs:
-        w.writerow([safe_csv_cell(e.id), safe_csv_cell(e.ex_type), safe_csv_cell(e.severity),
-                    safe_csv_cell(e.status), safe_csv_cell(e.currency or ""),
-                    safe_csv_cell(money_str(e.amount, e.currency)), safe_csv_cell(str(e.evidence))])
+        w.writerow([safe_csv_cell("EXCEPTION"), safe_csv_cell(e.id),
+                    safe_csv_cell(e.group_id or ""), safe_csv_cell(e.id), "", safe_csv_cell(e.ex_type),
+                    safe_csv_cell(e.severity), safe_csv_cell(e.status), safe_csv_cell(e.currency or ""),
+                    "", "", "", safe_csv_cell(money_str(e.amount, e.currency)),
+                    safe_csv_cell(json.dumps(e.evidence or {}, ensure_ascii=False, sort_keys=True))])
     db.add(ExportRecord(org_id=user.org_id, run_id=run_id, created_by=user.id, row_count=len(groups) + len(excs)))
     append_audit(db, user.org_id, user.id, user.email, "export.generated", "reconciliation_run", run_id,
                  payload={"rows": len(groups) + len(excs)})

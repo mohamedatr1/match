@@ -120,6 +120,10 @@ def test_export_formula_injection_escaped(client, owner):
     assert safe_csv_cell("-2+2").startswith("'")
     assert safe_csv_cell("@SUM(A1:A9)").startswith("'")
     assert safe_csv_cell("normal text") == "normal text"
+    assert safe_csv_cell("-120.00") == "-120.00"
+    assert safe_csv_cell("-3200.00") == "-3200.00"
+    assert safe_csv_cell("-1,234.56") == "-1,234.56"
+    assert safe_csv_cell("-120.00 DZD").startswith("'")  # text, not purely numeric
 
 
 def test_audit_chain_and_tamper_detection(client, owner):

@@ -128,3 +128,39 @@ def test_exception_lifecycle_and_finalize_guards(client, owner):
     # export works and contains headers
     exp = client.get(f"/api/v1/runs/{run['id']}/export.csv", headers=owner["headers"])
     assert exp.status_code == 200 and "group_id" in exp.text
+
+
+def test_export_single_table_json_evidence_and_negative_numbers(client, owner):
+    """CSV export is one consistent table (record_type GROUP/EXCEPTION), the
+    evidence column is standard JSON (true/null, not Python True/None), and
+    purely negative numeric values stay numeric for Excel SUM()."""
+    import csv, io, json
+    left = "FEE1,100.00,USD,payment,2026-01-05,,\n"
+    right = ("FEE1,97.50,USD,settlement,2026-01-06,2.50,\n"
+             "NEG1,-120.00,USD,fee,2026-01-06,,\n")
+    run = _scenario(client, owner, left, right, "T11")
+    exp = client.get(f"/api/v1/runs/{run['id']}/export.csv", headers=owner["headers"])
+    assert exp.status_code == 200, exp.text
+    rows = list(csv.reader(io.StringIO(exp.text)))
+    assert rows, "empty export"
+    header = rows[0]
+    assert header[:4] == ["record_type", "record_id", "group_id", "exception_id"]
+    assert "evidence" in header and "amount" in header and "severity" in header
+    assert all(len(r) == len(header) for r in rows[1:]), [len(r) for r in rows]
+    rec_types = {r[0] for r in rows[1:]}
+    assert rec_types == {"GROUP", "EXCEPTION"}, rec_types
+    ev_col = header.index("evidence")
+    amt_col = header.index("amount")
+    groups = [r for r in rows[1:] if r[0] == "GROUP"]
+    excs = [r for r in rows[1:] if r[0] == "EXCEPTION"]
+    assert groups and excs
+    g_ev_raw = groups[0][ev_col]
+    g_ev = json.loads(g_ev_raw)
+    assert g_ev.get("fee_explains_difference") is True
+    assert "True" not in g_ev_raw and "'" not in g_ev_raw
+    # exception evidence with null values (e.g. group_id/hint absent) is JSON null
+    exc_neg = [r for r in excs if r[amt_col] == "-120.00"]
+    assert exc_neg, excs
+    assert not exc_neg[0][amt_col].startswith("'")  # usable directly by SUM()
+    assert exc_neg[0][ev_col].startswith("{")
+    json.loads(exc_neg[0][ev_col])
