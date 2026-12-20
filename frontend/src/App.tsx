@@ -399,6 +399,9 @@ function Overview({ fail, goto }: any) {
 function Sources({ fail, ok }: any) {
   const [accounts, setAccounts] = useState<any[]>([]); const [profiles, setProfiles] = useState<any[]>([]);
   const [acctName, setAcctName] = useState(""); const [acctType, setAcctType] = useState("bank");
+  const [acctCurrency, setAcctCurrency] = useState("");
+  const [editId, setEditId] = useState(""); const [editName, setEditName] = useState("");
+  const [editType, setEditType] = useState("bank"); const [editCurrency, setEditCurrency] = useState("");
   const [profAcct, setProfAcct] = useState(""); const [profName, setProfName] = useState("");
   const [profVersion, setProfVersion] = useState("1");
   const [signConv, setSignConv] = useState("SIGNED_AS_PROVIDED");
@@ -450,6 +453,25 @@ function Sources({ fail, ok }: any) {
       { account_id: profAcct, name: profName, version: Number(profVersion) || 1, config: cfg }));
     if (r) { ok(`Profile "${r.name}" v${r.version} created.`); load(); }
   };
+  const startEdit = (a: any) => {
+    setEditId(a.id); setEditName(a.name); setEditType(a.account_type || "bank"); setEditCurrency(a.currency || "");
+  };
+  const saveEdit = async (a: any) => {
+    const r = await loadOrFail(fail, () => api.patch(`/api/v1/accounts/${a.id}`, {
+      name: editName.trim(), account_type: editType, currency: editCurrency.trim() ? editCurrency.trim().toUpperCase() : null,
+    }));
+    if (r) { ok(`Account "${r.name}" updated.`); setEditId(""); load(); }
+  };
+  const removeAccount = async (a: any) => {
+    if (!window.confirm(`Delete account "${a.name}"? This cannot be undone. Accounts with imported batches cannot be deleted.`)) return;
+    const r = await loadOrFail(fail, () => api.del(`/api/v1/accounts/${a.id}`));
+    if (r) {
+      ok(r.deleted_profiles ? `Account "${a.name}" deleted (with ${r.deleted_profiles} unused profile(s)).` : `Account "${a.name}" deleted.`);
+      if (editId === a.id) setEditId("");
+      if (profAcct === a.id) setProfAcct("");
+      load();
+    }
+  };
   const cfgSummary = (c: any) => {
     if (!c) return "—";
     const m = c.column_mapping || {};
@@ -458,14 +480,31 @@ function Sources({ fail, ok }: any) {
   return (<>
     <h1>Data Sources &amp; Import Profiles</h1>
     <div className="card"><h2 style={{ marginTop: 0 }}>Accounts</h2>
-      <form onSubmit={async (e) => { e.preventDefault(); const r = await loadOrFail(fail, () => api.post("/api/v1/accounts", { name: acctName, account_type: acctType })); if (r) { ok("Account created"); setAcctName(""); load(); } }}>
+      <form onSubmit={async (e) => { e.preventDefault(); const r = await loadOrFail(fail, () => api.post("/api/v1/accounts", { name: acctName, account_type: acctType, currency: acctCurrency.trim() || null })); if (r) { ok("Account created"); setAcctName(""); setAcctCurrency(""); load(); } }}>
         <div className="row">
           <input required placeholder="Account name" aria-label="Account name" value={acctName} onChange={(e) => setAcctName(e.target.value)} style={{ minWidth: 200 }} />
           <select value={acctType} onChange={(e) => setAcctType(e.target.value)} aria-label="Account type">
             <option>bank</option><option>payment_provider</option><option>internal</option><option>erp</option></select>
+          <input placeholder="Currency (optional)" aria-label="Account currency" value={acctCurrency} onChange={(e) => setAcctCurrency(e.target.value.toUpperCase())} style={{ width: 150 }} />
           <button className="primary">Create account</button></div></form>
-      <table style={{ marginTop: 12 }}><thead><tr><th>Name</th><th>Type</th><th>Currency</th></tr></thead><tbody>
-        {accounts.map((a) => <tr key={a.id}><td>{a.name}</td><td>{a.account_type}</td><td>{a.currency || "—"}</td></tr>)}</tbody></table>
+      <table style={{ marginTop: 12 }}><thead><tr><th>Name</th><th>Type</th><th>Currency</th><th>Actions</th></tr></thead><tbody>
+        {accounts.map((a) => editId === a.id ? (
+          <tr key={a.id}>
+            <td><input aria-label="Edit account name" value={editName} onChange={(e) => setEditName(e.target.value)} style={{ width: "100%" }} /></td>
+            <td><select aria-label="Edit account type" value={editType} onChange={(e) => setEditType(e.target.value)}>
+              <option>bank</option><option>payment_provider</option><option>internal</option><option>erp</option></select></td>
+            <td><input aria-label="Edit account currency" value={editCurrency} onChange={(e) => setEditCurrency(e.target.value.toUpperCase())} placeholder="—" style={{ width: 80 }} /></td>
+            <td><div className="row" style={{ gap: 6 }}>
+              <button className="small primary" type="button" onClick={() => saveEdit(a)}>Save</button>
+              <button className="small" type="button" onClick={() => setEditId("")}>Cancel</button></div></td>
+          </tr>
+        ) : (
+          <tr key={a.id}><td>{a.name}</td><td>{a.account_type}</td><td>{a.currency || "—"}</td>
+            <td><div className="row" style={{ gap: 6 }}>
+              <button className="small" type="button" aria-label={`Edit ${a.name}`} onClick={() => startEdit(a)}>Edit</button>
+              <button className="small" type="button" aria-label={`Delete ${a.name}`} onClick={() => removeAccount(a)}>Delete</button></div></td></tr>
+        ))}</tbody></table>
+      {accounts.length === 0 && <p className="muted">No accounts yet.</p>}
     </div>
     <div className="card"><h2 style={{ marginTop: 0 }}>New import profile</h2>
       <p className="small muted">Column names must match the file headers exactly. Dates, separators and sign convention are part of the profile and never guessed.</p>

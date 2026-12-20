@@ -2,8 +2,8 @@
 
 ## Run
 ```
-python -m pytest backend/tests -q     # 93 tests (SQLite)
-python scripts/pg_verify.py           # 93 tests on REAL PostgreSQL (embedded pgserver, no Docker) + alembic from empty + PG perf (2k pairs)
+python -m pytest backend/tests -q     # 96 tests (SQLite)
+python scripts/pg_verify.py           # 96 tests on REAL PostgreSQL (embedded pgserver, no Docker) + alembic from empty + PG perf (2k pairs)
 python scripts/load_test.py           # concurrent reads + confirm/finalize race invariants vs live server
 python scripts/wal_restore_verify.py  # PITR drill: base backup -> post-backup writes -> WAL archive -> crash -> replay -> verify
 python scripts/backup_restore_verify.py  # real pg_dump -> restore into clean cluster -> totals/audit/checksum verification
@@ -13,7 +13,7 @@ python scripts/e2e_live.py            # 25 LIVE HTTP checks vs running server on
 python scripts/perf.py 5000           # measured engine probe
 ```
 
-Verified 2026-12-12 on this machine (no Docker): pytest **93 passed on SQLite and 93 passed on real PostgreSQL** (`pg_verify.py`, incl. PG perf 2,000 pairs ≈ 4.2s); **backup→restore VERIFIED**; **WAL PITR VERIFIED** (exit 0, 11 transactions recovered via replay); **real Redis VERIFIED** (redis-server 5.0.14 on :6399 — queue test with `REDIS_URL=redis://127.0.0.1:6399/15`; CI uses a real `redis:7` service); **load test PASSED** (60 concurrent reads p95 ≈ 402ms local SQLite; confirm/finalize races exactly-one-winner); frontend build passes; **browser smoke ALL PASSED**; **live E2E 25/25 PASS**. Suites: financial-integrity, hardening, SSO/MFA/queue (`test_sso_mfa.py` incl. enrollment policy, password reset, audit anchoring), concurrency (`test_concurrency.py`). See `FINAL_RELEASE_REPORT.md`.
+Verified 2026-12-12 on this machine (no Docker): pytest **96 passed on SQLite and 96 passed on real PostgreSQL** (`pg_verify.py`, incl. PG perf 2,000 pairs ≈ 4.2s); **backup→restore VERIFIED**; **WAL PITR VERIFIED** (exit 0, 11 transactions recovered via replay); **real Redis VERIFIED** (redis-server 5.0.14 on :6399 — queue test with `REDIS_URL=redis://127.0.0.1:6399/15`; CI uses a real `redis:7` service); **load test PASSED** (60 concurrent reads p95 ≈ 402ms local SQLite; confirm/finalize races exactly-one-winner); frontend build passes; **browser smoke ALL PASSED**; **live E2E 25/25 PASS**. Suites: financial-integrity, hardening, SSO/MFA/queue (`test_sso_mfa.py` incl. enrollment policy, password reset, audit anchoring), concurrency (`test_concurrency.py`). See `FINAL_RELEASE_REPORT.md`.
 
 ## Coverage by area
 - **Financial arithmetic** (`test_financial.py`): exact Decimal sums, float rejection, locale separators (1.234,56 vs 1,234.56), currency scales (JPY 0, BHD 3), no-silent-rounding, accounting negatives, Hypothesis quantize property, currency-total formatting regression (`1241.5000000000` bug).

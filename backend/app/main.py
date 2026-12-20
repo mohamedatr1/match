@@ -7,7 +7,7 @@ from fastapi import (Depends, FastAPI, File, Form, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, RedirectResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import delete as sa_delete, func, select, update as sa_update
+from sqlalchemy import delete as sa_delete, func, or_, select, update as sa_update
 from sqlalchemy.orm import Session
 
 from .audit import append_audit, correlation_id_var, verify_chain
@@ -731,27 +731,144 @@ def create_api_key(body: dict, db: Session = Depends(get_db), user: User = Depen
 
 
 # ---------- accounts / sources / profiles ----------
+ACCOUNT_TYPES = {"bank", "payment_provider", "internal", "erp"}
+
+
+def _account_out(a: FinancialAccount) -> dict:
+    return {"id": a.id, "name": a.name, "account_type": a.account_type, "currency": a.currency}
+
+
+def _clean_account_name(raw: str | None) -> str:
+    name = (raw or "").strip()
+    if not name:
+        raise HTTPException(422, "account name cannot be empty")
+    if len(name) > 200:
+        raise HTTPException(422, "account name must be at most 200 characters")
+    return name
+
+
+def _clean_account_type(raw: str | None) -> str:
+    at = (raw or "").strip().lower()
+    if at not in ACCOUNT_TYPES:
+        raise HTTPException(422, f"unsupported account_type {raw!r}; supported: {sorted(ACCOUNT_TYPES)}")
+    return at
+
+
+def _clean_account_currency(db: Session, raw: str | None) -> str | None:
+    code = (raw or "").strip().upper()
+    if not code:
+        return None
+    if not re.match(r"^[A-Z]{3}$", code):
+        raise HTTPException(422, f"invalid currency code {raw!r}")
+    if db.get(Currency, code) is None:
+        raise HTTPException(422, f"unknown currency code (no metadata): {code!r}")
+    return code
+
+
 class AccountIn(BaseModel):
     name: str
     account_type: str = "bank"
     currency: str | None = None
 
 
+class AccountUpdateIn(BaseModel):
+    name: str | None = None
+    account_type: str | None = None
+    currency: str | None = None
+
+
 @app.post("/api/v1/accounts", status_code=201)
 def create_account(body: AccountIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     require_role(user, WRITE_ROLES)
-    a = FinancialAccount(org_id=user.org_id, name=body.name, account_type=body.account_type,
-                         currency=body.currency.upper() if body.currency else None)
+    name = _clean_account_name(body.name)
+    account_type = _clean_account_type(body.account_type)
+    currency = _clean_account_currency(db, body.currency)
+    a = FinancialAccount(org_id=user.org_id, name=name, account_type=account_type, currency=currency)
     db.add(a); db.flush()
     append_audit(db, user.org_id, user.id, user.email, "account.created", "financial_account", a.id)
     db.commit()
-    return {"id": a.id, "name": a.name, "account_type": a.account_type, "currency": a.currency}
+    return _account_out(a)
 
 
 @app.get("/api/v1/accounts")
 def list_accounts(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    rows = db.execute(select(FinancialAccount).where(FinancialAccount.org_id == user.org_id)).scalars().all()
-    return [{"id": a.id, "name": a.name, "account_type": a.account_type, "currency": a.currency} for a in rows]
+    rows = db.execute(select(FinancialAccount).where(FinancialAccount.org_id == user.org_id)
+                      .order_by(FinancialAccount.created_at)).scalars().all()
+    return [_account_out(a) for a in rows]
+
+
+@app.patch("/api/v1/accounts/{account_id}")
+def update_account(account_id: str, body: AccountUpdateIn, db: Session = Depends(get_db),
+                   user: User = Depends(get_current_user)):
+    require_role(user, WRITE_ROLES)
+    a = scoped(db, FinancialAccount, user.org_id, account_id)
+    fields = body.model_fields_set
+    changes: dict[str, dict] = {}
+    if "name" in fields:
+        name = _clean_account_name(body.name)
+        if name != a.name:
+            changes["name"] = {"from": a.name, "to": name}
+            a.name = name
+    if "account_type" in fields:
+        account_type = _clean_account_type(body.account_type)
+        if account_type != a.account_type:
+            changes["account_type"] = {"from": a.account_type, "to": account_type}
+            a.account_type = account_type
+    if "currency" in fields:
+        currency = _clean_account_currency(db, body.currency)
+        if currency != a.currency:
+            changes["currency"] = {"from": a.currency, "to": currency}
+            a.currency = currency
+    if changes:
+        append_audit(db, user.org_id, user.id, user.email, "account.updated", "financial_account", a.id,
+                     payload={"changes": changes})
+        db.commit()
+        db.refresh(a)
+    return _account_out(a)
+
+
+@app.delete("/api/v1/accounts/{account_id}")
+def delete_account(account_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Delete an account that has no imported data. Accounts referenced by an
+    import batch (staged or committed) or normalized transactions are part of
+    the evidence/audit trail and cannot be deleted — returns 409. Unused
+    profiles and data sources owned by the account are removed with it."""
+    require_role(user, WRITE_ROLES)
+    a = scoped(db, FinancialAccount, user.org_id, account_id)
+    profile_ids = [p.id for p in db.execute(
+        select(ImportProfile).where(ImportProfile.org_id == user.org_id,
+                                    ImportProfile.account_id == a.id)).scalars().all()]
+    src_ids = [s.id for s in db.execute(
+        select(DataSource).where(DataSource.org_id == user.org_id,
+                                 DataSource.account_id == a.id)).scalars().all()]
+    batch_q = select(func.count()).select_from(ImportBatch).where(
+        ImportBatch.org_id == user.org_id)
+    if profile_ids:
+        batch_q = batch_q.where(or_(ImportBatch.account_id == a.id,
+                                    ImportBatch.profile_id.in_(profile_ids)))
+    else:
+        batch_q = batch_q.where(ImportBatch.account_id == a.id)
+    batch_count = int(db.execute(batch_q).scalar() or 0)
+    txn_count = int(db.execute(select(func.count()).select_from(NormalizedTransaction).where(
+        NormalizedTransaction.org_id == user.org_id,
+        NormalizedTransaction.account_id == a.id)).scalar() or 0)
+    if batch_count or txn_count:
+        raise HTTPException(409, f"cannot delete account '{a.name}': referenced by {batch_count} import "
+                                 f"batch(es) and {txn_count} transaction(s); accounts with imported data "
+                                 f"are kept for audit/evidence integrity")
+    snapshot = _account_out(a)
+    if profile_ids:
+        db.execute(sa_delete(ImportProfile).where(ImportProfile.org_id == user.org_id,
+                                                  ImportProfile.id.in_(profile_ids)))
+    if src_ids:
+        db.execute(sa_delete(DataSource).where(DataSource.org_id == user.org_id,
+                                               DataSource.id.in_(src_ids)))
+    db.delete(a)
+    append_audit(db, user.org_id, user.id, user.email, "account.deleted", "financial_account", account_id,
+                 payload={"account": snapshot, "deleted_profiles": len(profile_ids),
+                          "deleted_sources": len(src_ids)})
+    db.commit()
+    return {"deleted": True, "id": account_id, "deleted_profiles": len(profile_ids)}
 
 
 class SourceIn(BaseModel):
