@@ -788,9 +788,20 @@ def create_profile(body: ProfileIn, db: Session = Depends(get_db), user: User = 
     scoped(db, FinancialAccount, user.org_id, body.account_id)
     cfg = body.config or {}
     mapping = cfg.get("column_mapping", {})
-    for logical in ("external_reference", "amount", "currency", "transaction_date"):
-        if logical not in mapping:
-            raise HTTPException(422, f"column_mapping missing {logical}")
+    from .financial import CURRENCY_RE as _CURRENCY_RE
+    default_currency = str(cfg.get("default_currency") or "").strip().upper()
+    if default_currency and not _CURRENCY_RE.match(default_currency):
+        raise HTTPException(422, f"invalid default_currency {default_currency!r}")
+    required_logical = ["external_reference", "amount", "transaction_date"]
+    if not default_currency:
+        required_logical.append("currency")
+    for logical in required_logical:
+        if not mapping.get(logical):
+            raise HTTPException(422, f"column_mapping missing {logical}"
+                                       + ("" if logical != "currency" else " (or set default_currency)"))
+    if default_currency and not mapping.get("currency"):
+        cfg["default_currency"] = default_currency
+        cfg["required_columns"] = ["external_reference", "amount", "transaction_date"]
     from .importer import SUPPORTED_SIGN_CONVENTIONS as _SSC
     convention = str(cfg.get("sign_convention") or "SIGNED_AS_PROVIDED").upper()
     if convention not in _SSC:
@@ -829,8 +840,11 @@ async def create_import(profile_id: str = Form(...), account_id: str = Form(...)
     profile = scoped(db, ImportProfile, user.org_id, profile_id)
     scoped(db, FinancialAccount, user.org_id, account_id)
     data = await file.read()
+    pcfg = profile.config or {}
+    encoding = pcfg.get("encoding") or "utf-8"
+    delimiter = pcfg.get("csv_delimiter") or ","
     try:
-        file_type = sniff_and_validate_file(file.filename or "", data)
+        file_type = sniff_and_validate_file(file.filename or "", data, encoding=encoding)
     except ImportFailure as e:
         raise HTTPException(422, str(e))
     checksum = hashlib.sha256(data).hexdigest()
@@ -839,7 +853,7 @@ async def create_import(profile_id: str = Form(...), account_id: str = Form(...)
     if dup:
         raise HTTPException(409, f"duplicate upload: same checksum as batch {dup.id} (status {dup.status})")
     try:
-        rows = extract_rows(file_type, data)
+        rows = extract_rows(file_type, data, delimiter=delimiter, encoding=encoding)
     except ImportFailure as e:
         raise HTTPException(422, str(e))
     batch = ImportBatch(org_id=user.org_id, profile_id=profile.id, account_id=account_id,

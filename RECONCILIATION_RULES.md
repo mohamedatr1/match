@@ -15,6 +15,9 @@ Allocation during phase execution is separate from accounting classification. Ev
 
 Currency rule: different currencies are never matched. FX requires explicit rate source/timestamp/policy (not implemented — by design, no silent inference).
 
+## Import profiles for real invoice/facture files
+Profiles are versioned and declare everything explicitly: `column_mapping` (external_reference, amount, transaction_date required; currency required unless `default_currency` is set; optional transaction_type, fee_amount, related_reference, direction), `date_format` (strftime, e.g. `%d/%m/%Y`), `decimal_separator`, `thousands_separator`, `sign_convention` (+ optional `direction_field` / `source_sign_mapping`), `csv_delimiter` (`,` `;` tab `|`), `encoding` (`utf-8` default, `cp1252`, `latin-1`), `default_currency`, and `required_columns`. Type aliases normalize invoice vocabulary: `invoice`/`facture`/`paiement`/`facture_client` → `payment`, `avoir`/`credit_note`/`remboursement` → `refund` (canonical direction still comes from the sign convention, never from the word). Type compatibility includes `payment` ↔ `bank_credit` / `bank_debit` so invoice files reconcile against bank statement lines; signed amounts still enforce direction. Unsupported delimiters/encodings/currencies are rejected explicitly, never guessed.
+
 ## Canonical direction & sign conventions (import profiles)
 Canonical signed amount: **positive = money in to the business (economic credit), negative = money out (economic debit)** — regardless of how the source system formats its numbers. Each `ImportProfile` must declare how its source is interpreted; the importer applies exactly one explicit policy and persists evidence (`source_direction_raw`, `sign_convention`, `normalization_evidence` with source/canonical amounts and perspective):
 

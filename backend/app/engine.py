@@ -16,6 +16,9 @@ COMPATIBLE = {
     ("payment", "settlement"), ("payment", "payout"), ("payment", "payment"),
     ("order", "settlement"), ("order", "payment"), ("settlement", "payout"),
     ("bank_credit", "settlement"), ("bank_credit", "payout"), ("transfer", "transfer"),
+    # invoice/facture payments <-> bank statement lines. Direction is still
+    # enforced by the signed amounts (a credit payment never matches a debit).
+    ("payment", "bank_credit"), ("payment", "bank_debit"),
     ("fee", "fee"), ("chargeback", "chargeback"), ("refund", "refund"),
     ("reversal", "reversal"),
 }

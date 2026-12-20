@@ -223,7 +223,6 @@ function Login({ onLogin }: { onLogin: (t: string) => void }) {
         {mode === "login" ? <>New organization? <button type="button" onClick={() => setMode("register")} style={{ border: 0, padding: 0, color: "var(--accent-dark)", background: "none", fontWeight: 600 }}>Register</button></>
           : <>Already registered? <button type="button" onClick={() => setMode("login")} style={{ border: 0, padding: 0, color: "var(--accent-dark)", background: "none", fontWeight: 600 }}>Sign in</button></>}
       </p>
-      <p className="small muted">Demo (after <span className="mono">app.seed</span>): demo@match.local / Demo-pass-123</p>
     </form></div></div>
   );
 }
@@ -401,34 +400,146 @@ function Sources({ fail, ok }: any) {
   const [accounts, setAccounts] = useState<any[]>([]); const [profiles, setProfiles] = useState<any[]>([]);
   const [acctName, setAcctName] = useState(""); const [acctType, setAcctType] = useState("bank");
   const [profAcct, setProfAcct] = useState(""); const [profName, setProfName] = useState("");
+  const [profVersion, setProfVersion] = useState("1");
+  const [signConv, setSignConv] = useState("SIGNED_AS_PROVIDED");
+  const [defaultCurrency, setDefaultCurrency] = useState("USD");
+  const [dateFormat, setDateFormat] = useState("%Y-%m-%d");
+  const [decSep, setDecSep] = useState("."); const [thouSep, setThouSep] = useState(",");
+  const [csvDelim, setCsvDelim] = useState(","); const [encoding, setEncoding] = useState("utf-8");
+  const [mapRef, setMapRef] = useState("reference"); const [mapAmount, setMapAmount] = useState("amount");
+  const [mapCurrency, setMapCurrency] = useState("currency"); const [mapType, setMapType] = useState("type");
+  const [mapDate, setMapDate] = useState("date"); const [mapFee, setMapFee] = useState("fee");
+  const [mapRelated, setMapRelated] = useState("related_ref"); const [mapDirection, setMapDirection] = useState("direction");
+  const [signMapping, setSignMapping] = useState("payment=1, settlement=1, refund=-1, reversal=-1, chargeback=-1");
   const load = async () => {
     const a = await loadOrFail(fail, () => api.get("/api/v1/accounts")); if (a) setAccounts(a);
     const p = await loadOrFail(fail, () => api.get("/api/v1/import-profiles")); if (p) setProfiles(p);
   };
   useEffect(() => { load(); }, []); // eslint-disable-line
-  const DEFAULT_CFG = { column_mapping: { external_reference: "reference", amount: "amount", currency: "currency", transaction_type: "type", transaction_date: "date", fee_amount: "fee", related_reference: "related_ref" }, date_format: "%Y-%m-%d", decimal_separator: ".", thousands_separator: ",", required_columns: ["external_reference", "amount", "currency", "transaction_date"] };
+  const createProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const mapping: Record<string, string> = {};
+    const put = (k: string, v: string) => { if (v.trim()) mapping[k] = v.trim(); };
+    put("external_reference", mapRef); put("amount", mapAmount); put("currency", mapCurrency);
+    put("transaction_type", mapType); put("transaction_date", mapDate); put("fee_amount", mapFee);
+    put("related_reference", mapRelated); put("direction", mapDirection);
+    const cfg: any = {
+      column_mapping: mapping, date_format: dateFormat.trim() || "%Y-%m-%d",
+      decimal_separator: decSep, thousands_separator: thouSep === "(none)" ? "" : thouSep,
+      sign_convention: signConv, csv_delimiter: csvDelim, encoding: encoding,
+    };
+    if (defaultCurrency.trim()) cfg.default_currency = defaultCurrency.trim().toUpperCase();
+    if (!mapping.currency && !cfg.default_currency) { fail(new Error("Map a currency column or set a default currency")); return; }
+    const req = ["external_reference", "amount", "transaction_date"];
+    if (mapping.currency) req.push("currency");
+    cfg.required_columns = req;
+    if (signConv === "ABSOLUTE_WITH_DIRECTION") {
+      if (!mapDirection.trim()) { fail(new Error("ABSOLUTE_WITH_DIRECTION needs a direction column")); return; }
+      cfg.direction_field = mapDirection.trim();
+    }
+    if (signConv === "SOURCE_SPECIFIC_MAPPING") {
+      const parsed: Record<string, number> = {};
+      for (const part of signMapping.split(",")) {
+        const [k, v] = part.split("=").map((x) => (x || "").trim());
+        if (!k || !["1", "-1", "+1"].includes(v)) { fail(new Error(`Invalid sign mapping entry: ${part.trim()}`)); return; }
+        parsed[k.toLowerCase()] = Number(v);
+      }
+      cfg.source_sign_mapping = parsed;
+    }
+    const r = await loadOrFail(fail, () => api.post("/api/v1/import-profiles",
+      { account_id: profAcct, name: profName, version: Number(profVersion) || 1, config: cfg }));
+    if (r) { ok(`Profile "${r.name}" v${r.version} created.`); load(); }
+  };
+  const cfgSummary = (c: any) => {
+    if (!c) return "—";
+    const m = c.column_mapping || {};
+    return `ref=${m.external_reference || "—"} · amount=${m.amount || "—"} · cur=${m.currency || c.default_currency || "—"} · date=${m.transaction_date || "—"} (${c.date_format || "%Y-%m-%d"}) · dec "${c.decimal_separator ?? "."}" thou "${c.thousands_separator ?? ","}" · delim "${c.csv_delimiter === "\\t" ? "tab" : (c.csv_delimiter ?? ",")}" · ${c.encoding || "utf-8"} · ${c.sign_convention || "SIGNED_AS_PROVIDED"}`;
+  };
   return (<>
     <h1>Data Sources &amp; Import Profiles</h1>
-    <div className="grid2">
-      <div className="card"><h2 style={{ marginTop: 0 }}>Accounts</h2>
-        <form onSubmit={async (e) => { e.preventDefault(); const r = await loadOrFail(fail, () => api.post("/api/v1/accounts", { name: acctName, account_type: acctType })); if (r) { ok("Account created"); setAcctName(""); load(); } }}>
-          <label className="fl" htmlFor="an">Account name</label><input id="an" required value={acctName} onChange={(e) => setAcctName(e.target.value)} style={{ width: "100%" }} />
-          <label className="fl" htmlFor="at">Type</label><select id="at" value={acctType} onChange={(e) => setAcctType(e.target.value)} style={{ width: "100%" }}>
+    <div className="card"><h2 style={{ marginTop: 0 }}>Accounts</h2>
+      <form onSubmit={async (e) => { e.preventDefault(); const r = await loadOrFail(fail, () => api.post("/api/v1/accounts", { name: acctName, account_type: acctType })); if (r) { ok("Account created"); setAcctName(""); load(); } }}>
+        <div className="row">
+          <input required placeholder="Account name" aria-label="Account name" value={acctName} onChange={(e) => setAcctName(e.target.value)} style={{ minWidth: 200 }} />
+          <select value={acctType} onChange={(e) => setAcctType(e.target.value)} aria-label="Account type">
             <option>bank</option><option>payment_provider</option><option>internal</option><option>erp</option></select>
-          <p><button className="primary">Create account</button></p></form>
-        <table><thead><tr><th>Name</th><th>Type</th><th>Currency</th></tr></thead><tbody>
-          {accounts.map((a) => <tr key={a.id}><td>{a.name}</td><td>{a.account_type}</td><td>{a.currency || "—"}</td></tr>)}</tbody></table>
-      </div>
-      <div className="card"><h2 style={{ marginTop: 0 }}>Import profiles</h2>
-        <form onSubmit={async (e) => { e.preventDefault(); const r = await loadOrFail(fail, () => api.post("/api/v1/import-profiles", { account_id: profAcct, name: profName, version: 1, config: DEFAULT_CFG })); if (r) { ok("Profile created (reference/amount/currency/type/date/fee/related_ref, yyyy-mm-dd, decimal '.')"); load(); } }}>
-          <label className="fl" htmlFor="pa">Account</label><select id="pa" required value={profAcct} onChange={(e) => setProfAcct(e.target.value)} style={{ width: "100%" }}>
-            <option value="">Select…</option>{accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</select>
-          <label className="fl" htmlFor="pn">Profile name</label><input id="pn" required value={profName} onChange={(e) => setProfName(e.target.value)} style={{ width: "100%" }} />
-          <p className="small muted">Headers: reference, amount, currency, type, date, fee, related_ref</p>
-          <p><button className="primary">Create profile</button></p></form>
-        <table><thead><tr><th>Name</th><th>Version</th></tr></thead><tbody>
-          {profiles.map((p) => <tr key={p.id}><td>{p.name}</td><td>v{p.version}</td></tr>)}</tbody></table>
-      </div>
+          <button className="primary">Create account</button></div></form>
+      <table style={{ marginTop: 12 }}><thead><tr><th>Name</th><th>Type</th><th>Currency</th></tr></thead><tbody>
+        {accounts.map((a) => <tr key={a.id}><td>{a.name}</td><td>{a.account_type}</td><td>{a.currency || "—"}</td></tr>)}</tbody></table>
+    </div>
+    <div className="card"><h2 style={{ marginTop: 0 }}>New import profile</h2>
+      <p className="small muted">Column names must match the file headers exactly. Dates, separators and sign convention are part of the profile and never guessed.</p>
+      <form onSubmit={createProfile}>
+        <div className="grid2">
+          <div>
+            <label className="fl" htmlFor="pa">Account</label>
+            <select id="pa" required value={profAcct} onChange={(e) => setProfAcct(e.target.value)} style={{ width: "100%" }}>
+              <option value="">Select…</option>{accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</select>
+            <label className="fl" htmlFor="pn">Profile name</label>
+            <input id="pn" required value={profName} onChange={(e) => setProfName(e.target.value)} style={{ width: "100%" }} placeholder="e.g. Factures clients CSV" />
+            <div className="row" style={{ marginTop: 10 }}>
+              <div><label className="fl" htmlFor="pv">Version</label><input id="pv" type="number" min={1} value={profVersion} onChange={(e) => setProfVersion(e.target.value)} style={{ width: 80 }} /></div>
+              <div><label className="fl" htmlFor="sc">Sign convention</label>
+                <select id="sc" value={signConv} onChange={(e) => setSignConv(e.target.value)}>
+                  <option value="SIGNED_AS_PROVIDED">SIGNED_AS_PROVIDED (+ in / − out)</option>
+                  <option value="CREDIT_POSITIVE">CREDIT_POSITIVE (+ = money in)</option>
+                  <option value="DEBIT_POSITIVE">DEBIT_POSITIVE (+ = money out)</option>
+                  <option value="ABSOLUTE_WITH_DIRECTION">ABSOLUTE_WITH_DIRECTION (uses direction col)</option>
+                  <option value="SOURCE_SPECIFIC_MAPPING">SOURCE_SPECIFIC_MAPPING (±1 per type)</option>
+                </select></div>
+            </div>
+            {signConv === "SOURCE_SPECIFIC_MAPPING" && (<>
+              <label className="fl" htmlFor="sm">Sign mapping (type=±1, …)</label>
+              <input id="sm" value={signMapping} onChange={(e) => setSignMapping(e.target.value)} style={{ width: "100%" }} className="mono" /></>)}
+            <div className="row" style={{ marginTop: 10 }}>
+              <div><label className="fl" htmlFor="df">Date format</label>
+                <input id="df" list="datefmts" value={dateFormat} onChange={(e) => setDateFormat(e.target.value)} style={{ width: 130 }} className="mono" />
+                <datalist id="datefmts"><option value="%Y-%m-%d" /><option value="%d/%m/%Y" /><option value="%m/%d/%Y" /><option value="%d-%m-%Y" /><option value="%Y/%m/%d" /><option value="%d.%m.%Y" /></datalist></div>
+              <div><label className="fl" htmlFor="ds">Decimal</label><select id="ds" value={decSep} onChange={(e) => setDecSep(e.target.value)}><option value=".">.</option><option value=",">,</option></select></div>
+              <div><label className="fl" htmlFor="ts">Thousands</label><select id="ts" value={thouSep} onChange={(e) => setThouSep(e.target.value)}>
+                <option value=",">,</option><option value=".">.</option><option value=" ">space</option><option value="(none)">(none)</option></select></div>
+              <div><label className="fl" htmlFor="dc">Default currency</label>
+                <input id="dc" value={defaultCurrency} onChange={(e) => setDefaultCurrency(e.target.value.toUpperCase())} style={{ width: 70 }} placeholder="USD" /></div>
+            </div>
+            <div className="row" style={{ marginTop: 10 }}>
+              <div><label className="fl" htmlFor="cd">CSV delimiter</label>
+                <select id="cd" value={csvDelim} onChange={(e) => setCsvDelim(e.target.value)}>
+                  <option value=",">, comma</option><option value=";">; semicolon</option>
+                  <option value={"\t"}>tab</option><option value="|">| pipe</option></select></div>
+              <div><label className="fl" htmlFor="enc">CSV encoding</label>
+                <select id="enc" value={encoding} onChange={(e) => setEncoding(e.target.value)}>
+                  <option value="utf-8">UTF-8</option><option value="cp1252">Windows-1252</option>
+                  <option value="latin-1">Latin-1</option></select></div>
+            </div>
+            <p className="small muted" style={{ marginTop: 8 }}>Default currency is used when there is no currency column in the file.</p>
+          </div>
+          <div>
+            <label className="fl" htmlFor="mr">Column → external reference (invoice no.) *</label>
+            <input id="mr" required value={mapRef} onChange={(e) => setMapRef(e.target.value)} style={{ width: "100%" }} />
+            <label className="fl" htmlFor="ma">Column → amount (signed, gross) *</label>
+            <input id="ma" required value={mapAmount} onChange={(e) => setMapAmount(e.target.value)} style={{ width: "100%" }} />
+            <label className="fl" htmlFor="md">Column → date *</label>
+            <input id="md" required value={mapDate} onChange={(e) => setMapDate(e.target.value)} style={{ width: "100%" }} />
+            <div className="row">
+              <div style={{ flex: 1 }}><label className="fl" htmlFor="mc">Column → currency</label><input id="mc" value={mapCurrency} onChange={(e) => setMapCurrency(e.target.value)} style={{ width: "100%" }} /></div>
+              <div style={{ flex: 1 }}><label className="fl" htmlFor="mt">Column → type</label><input id="mt" value={mapType} onChange={(e) => setMapType(e.target.value)} style={{ width: "100%" }} /></div>
+            </div>
+            <div className="row">
+              <div style={{ flex: 1 }}><label className="fl" htmlFor="mf">Column → fee</label><input id="mf" value={mapFee} onChange={(e) => setMapFee(e.target.value)} style={{ width: "100%" }} /></div>
+              <div style={{ flex: 1 }}><label className="fl" htmlFor="mrel">Column → related ref</label><input id="mrel" value={mapRelated} onChange={(e) => setMapRelated(e.target.value)} style={{ width: "100%" }} /></div>
+            </div>
+            <div className="row">
+              <div style={{ flex: 1 }}><label className="fl" htmlFor="mdir">Column → direction (credit/debit)</label><input id="mdir" value={mapDirection} onChange={(e) => setMapDirection(e.target.value)} style={{ width: "100%" }} /></div>
+              <div style={{ flex: 1 }}><label className="fl" htmlFor="mtd">Type default if no type column</label><input id="mtd" disabled value="payment" style={{ width: "100%" }} /></div>
+            </div>
+            <p className="small muted">Common types: payment, settlement, payout, bank_credit, bank_debit, refund, reversal, chargeback, fee. Aliases: invoice/facture → payment, avoir/credit_note → refund.</p>
+          </div>
+        </div>
+        <p style={{ marginTop: 14 }}><button className="primary">Create profile</button></p>
+      </form>
+      <table style={{ marginTop: 10 }}><thead><tr><th>Name</th><th>Version</th><th>Config</th></tr></thead><tbody>
+        {profiles.map((p) => <tr key={p.id}><td>{p.name}</td><td>v{p.version}</td><td className="evidence">{cfgSummary(p.config)}</td></tr>)}</tbody></table>
+      {profiles.length === 0 && <p className="muted">No profiles yet.</p>}
     </div>
   </>);
 }

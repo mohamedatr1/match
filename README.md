@@ -44,8 +44,8 @@ docker compose up --build
 ## Tests
 
 ```powershell
-.\.venv\Scripts\python -m pytest backend\tests -q        # 87 tests (SQLite; install via backend\requirements-dev.txt)
-.\.venv\Scripts\python scripts\pg_verify.py                # 87 tests on real PostgreSQL (embedded, no Docker) + PG perf
+.\.venv\Scripts\python -m pytest backend\tests -q        # 91 tests (SQLite; install via backend\requirements-dev.txt)
+.\.venv\Scripts\python scripts\pg_verify.py                # 91 tests on real PostgreSQL (embedded, no Docker) + PG perf
 .\.venv\Scripts\python scripts\load_test.py                # concurrent reads + confirm/finalize race invariants (live server)
 .\.venv\Scripts\python scripts\wal_restore_verify.py       # WAL point-in-time recovery drill (base backup + replay)
 .\scripts\run_acceptance.ps1                               # full acceptance suite (SQLite+PG+backups+live checks)

@@ -18,16 +18,37 @@ MAX_CELL_LEN = int(os.environ.get("MAX_CELL_LEN", "10000"))
 STORAGE_DIR = Path(os.environ.get("MATCH_STORAGE_DIR", "./storage"))
 TXN_TYPES = {"payment", "settlement", "fee", "refund", "reversal", "chargeback",
              "payout", "adjustment", "transfer", "order", "bank_credit", "bank_debit"}
-# normalize common aliases to canonical types (explicit, documented)
+# normalize common aliases to canonical types (explicit, documented).
+# Invoice/facture vocabulary maps to the canonical 'payment' (money IN to the
+# business) / 'refund' (avoir) types; source direction still comes from the
+# profile sign convention, never from the word alone.
 TYPE_ALIASES = {"credit": "payment", "debit": "payment", "sale": "payment",
-                "purchase": "payment", "order_payment": "payment"}
+                "purchase": "payment", "order_payment": "payment",
+                "invoice": "payment", "facture": "payment", "paiement": "payment",
+                "facture_client": "payment", "avoir": "refund", "credit_note": "refund",
+                "remboursement": "refund"}
+
+
+SUPPORTED_ENCODINGS = {"utf-8": "utf-8-sig", "utf8": "utf-8-sig", "cp1252": "cp1252",
+                       "windows-1252": "cp1252", "latin-1": "latin-1", "iso-8859-1": "iso-8859-1"}
+SUPPORTED_DELIMITERS = {",", ";", "\t", "|"}
 
 
 class ImportFailure(Exception):
     pass
 
 
-def sniff_and_validate_file(filename: str, data: bytes) -> str:
+def _decode_csv(data: bytes, encoding: str | None) -> str:
+    key = str(encoding or "utf-8").strip().lower()
+    if key not in SUPPORTED_ENCODINGS:
+        raise ImportFailure(f"unsupported CSV encoding {encoding!r}; supported: {sorted(set(SUPPORTED_ENCODINGS))}")
+    try:
+        return data.decode(SUPPORTED_ENCODINGS[key])
+    except UnicodeDecodeError as e:
+        raise ImportFailure(f"invalid {encoding or 'utf-8'} encoding") from e
+
+
+def sniff_and_validate_file(filename: str, data: bytes, encoding: str | None = "utf-8") -> str:
     if len(data) == 0:
         raise ImportFailure("empty file")
     if len(data) > MAX_FILE_BYTES:
@@ -36,10 +57,7 @@ def sniff_and_validate_file(filename: str, data: bytes) -> str:
     if ext not in ("csv", "xlsx"):
         raise ImportFailure(f"unsupported file extension: {ext!r}")
     if ext == "csv":
-        try:
-            data.decode("utf-8-sig")
-        except UnicodeDecodeError as e:
-            raise ImportFailure("invalid UTF-8 encoding") from e
+        _decode_csv(data, encoding)  # validates encoding explicitly chosen in the profile
         if data[:4] == b"PK\x03\x04":
             raise ImportFailure("CSV file is actually a ZIP/XLSX archive")
         return "csv"
@@ -88,11 +106,15 @@ def _parse_date(text, fmt):
     return dt
 
 
-def extract_rows(file_type: str, data: bytes) -> list[dict]:
+def extract_rows(file_type: str, data: bytes, delimiter: str | None = None,
+                 encoding: str | None = None) -> list[dict]:
     rows: list[dict] = []
     if file_type == "csv":
-        text = data.decode("utf-8-sig")
-        reader = csv.reader(io.StringIO(text))
+        delim = delimiter or ","
+        if delim not in SUPPORTED_DELIMITERS:
+            raise ImportFailure(f"unsupported CSV delimiter {delimiter!r}; supported: ',' ';' tab '|'")
+        text = _decode_csv(data, encoding)
+        reader = csv.reader(io.StringIO(text), delimiter=delim)
         try:
             header = next(reader)
         except StopIteration:
@@ -237,6 +259,9 @@ def validate_and_normalize_preview(row: dict, cfg: dict, scales: dict | None = N
             return None
         return row.get(col)
     required = cfg.get("required_columns") or ["external_reference", "amount", "currency", "transaction_date"]
+    # A default_currency in the profile removes the need for a per-row currency column.
+    if cfg.get("default_currency") and not mapping.get("currency"):
+        required = [r for r in required if r != "currency"]
     for logical in required:
         col = mapping.get(logical)
         if col is None:
@@ -248,8 +273,12 @@ def validate_and_normalize_preview(row: dict, cfg: dict, scales: dict | None = N
     date_fmt = cfg.get("date_format", "%Y-%m-%d")
     currency_raw = get("currency")
     currency = str(currency_raw).strip().upper() if currency_raw is not None else ""
+    if not currency and cfg.get("default_currency"):
+        currency = str(cfg.get("default_currency")).strip().upper()
     if currency and not CURRENCY_RE.match(currency):
         errors.append(f"invalid currency code {currency!r}")
+    elif not currency:
+        errors.append("missing currency (map a currency column or set default_currency in the profile)")
     # transaction type resolved early: SOURCE_SPECIFIC_MAPPING keys depend on it
     ttype_raw_early = str(get("transaction_type") or "payment").strip().lower()
     ttype_early = TYPE_ALIASES.get(ttype_raw_early, ttype_raw_early)
