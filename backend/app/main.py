@@ -12,7 +12,8 @@ from sqlalchemy.orm import Session
 
 from .audit import append_audit, correlation_id_var, verify_chain
 from .database import Base, SessionLocal, engine, get_db
-from .engine import ENGINE_VERSION, _types_compatible, recompute_run_totals, run_reconciliation
+from .engine import (ENGINE_VERSION, _types_compatible, has_refund_intent, recompute_run_totals,
+                     run_reconciliation)
 from .financial import (CURRENCY_MINOR_UNITS, FinancialError, currency_metadata_version,
                         quantize_money, validate_amount_for_currency)
 from .importer import (ImportFailure, commit_batch, extract_rows, sniff_and_validate_file,
@@ -102,6 +103,7 @@ def txn_dict(t: NormalizedTransaction):
             "transaction_at": t.transaction_at.isoformat() if t.transaction_at else None,
             "fee_amount": money_str(t.fee_amount, t.currency), "net_settlement_amount": money_str(t.net_settlement_amount, t.currency),
             "related_reference": t.related_reference, "account_id": t.account_id,
+            "memo": getattr(t, "memo", None), "counterparty": getattr(t, "counterparty", None),
             "import_batch_id": t.import_batch_id, "source_record_id": t.source_record_id,
             "duplicate_candidate": t.duplicate_candidate,
             "source_direction_raw": getattr(t, "source_direction_raw", None),
@@ -1251,13 +1253,47 @@ class RuleIn(BaseModel):
     config: dict = {}
 
 
+def _decimal_setting(raw, name: str, allow_empty: bool = False) -> str:
+    """Validate a rule decimal setting and return its exact decimal text
+    (never float, never silent rounding)."""
+    if raw is None or str(raw).strip() == "":
+        if allow_empty:
+            return "0"
+        raise HTTPException(422, f"{name} is required")
+    try:
+        d = Decimal(str(raw).strip())
+    except (InvalidOperation, ValueError):
+        raise HTTPException(422, f"{name} must be a decimal number")
+    if not d.is_finite() or d < 0:
+        raise HTTPException(422, f"{name} must be a finite non-negative decimal")
+    return format(d, "f")
+
+
 @app.post("/api/v1/rules", status_code=201)
 def create_rule(body: RuleIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     require_role(user, WRITE_ROLES)
-    cfg = {"date_tolerance_days": 3, "reference_normalization": "trim", "auto_confirm_exact": True,
-           "max_group_size": 4, "candidate_search_limit": 20000, "group_candidate_cap": 50,
-           "suggest_unique_amount": True}
-    cfg.update(body.config or {})
+    cfg = {"date_tolerance_days": 3, "reference_normalization": "trim",
+           "fee_tolerance_amount": "0.00", "allow_unscoped_exact_sum": False,
+           "auto_confirm_exact": True, "max_group_size": 4, "candidate_search_limit": 20000,
+           "group_candidate_cap": 50, "suggest_unique_amount": True}
+    incoming = dict(body.config or {})
+    if "fee_tolerance_amount" in incoming:
+        incoming["fee_tolerance_amount"] = _decimal_setting(incoming["fee_tolerance_amount"],
+                                                             "fee_tolerance_amount")
+    if incoming.get("fee_tolerance_by_currency") is not None:
+        by_cur = incoming["fee_tolerance_by_currency"]
+        if not isinstance(by_cur, dict):
+            raise HTTPException(422, "fee_tolerance_by_currency must be an object {currency: amount}")
+        norm_by_cur = {}
+        for code, amount in by_cur.items():
+            c = str(code or "").strip().upper()
+            if not re.match(r"^[A-Z]{3}$", c) or db.get(Currency, c) is None:
+                raise HTTPException(422, f"fee_tolerance_by_currency: unknown currency {code!r}")
+            norm_by_cur[c] = _decimal_setting(amount, f"fee_tolerance_by_currency[{c}]")
+        incoming["fee_tolerance_by_currency"] = norm_by_cur
+    cfg.update(incoming)
+    if not isinstance(cfg.get("fee_tolerance_amount"), str):
+        cfg["fee_tolerance_amount"] = _decimal_setting(cfg.get("fee_tolerance_amount"), "fee_tolerance_amount")
     r = ReconciliationRule(org_id=user.org_id, name=body.name, version=body.version, config=cfg, created_by=user.id)
     db.add(r)
     try:
@@ -1485,8 +1521,10 @@ def confirm_match(group_id: str, body: dict, db: Session = Depends(get_db), user
     # not type-matrix compatibility or same-sign equality.
     refund_linked = g.classification in ("REFUND_LINKED", "REVERSAL_LINKED", "CHARGEBACK_LINKED")
     if refund_linked:
-        if not all(t.transaction_type in ("refund", "reversal", "chargeback") for t in right_txns):
-            raise HTTPException(422, "refund/reversal-linked groups require refund, reversal or chargeback transactions on the settlement side")
+        if not all(t.transaction_type in ("refund", "reversal", "chargeback") or has_refund_intent(t)
+                   for t in right_txns):
+            raise HTTPException(422, "refund/reversal-linked groups require refund, reversal, chargeback or "
+                                     "refund-described settlement transactions on the settlement side")
     else:
         for lt in left_txns:
             for rt in right_txns:
@@ -1496,12 +1534,16 @@ def confirm_match(group_id: str, body: dict, db: Session = Depends(get_db), user
         left_sum = sum((t.signed_amount for t in left_txns), Decimal(0))
         right_sum = sum((t.signed_amount for t in right_txns), Decimal(0))
         fees = sum(((t.fee_amount or Decimal(0)) for t in left_txns + right_txns), Decimal(0))
-    balanced = left_sum == right_sum or (fees > 0 and (left_sum >= 0) == (right_sum >= 0)
-                                         and abs(left_sum) == abs(right_sum) + fees)
+        # A FEE_ADJUSTED group records the exact gross-net fee difference
+        # (bank fees and/or fee tolerance consumed) on the group.
+        group_fee = Decimal(g.fee_total or 0) if g.classification == "FEE_ADJUSTED" else Decimal(0)
+        recorded_fee = group_fee if group_fee > fees else fees
+    balanced = left_sum == right_sum or (recorded_fee > 0 and (left_sum >= 0) == (right_sum >= 0)
+                                         and abs(left_sum) == abs(right_sum) + recorded_fee)
     if not balanced and refund_linked:
         balanced = (left_sum + right_sum == 0)
     if not balanced:
-        raise HTTPException(422, f"unbalanced selection: left={left_sum} right={right_sum} fees={fees} ({g.currency})")
+        raise HTTPException(422, f"unbalanced selection: left={left_sum} right={right_sum} fees={recorded_fee} ({g.currency})")
     existing = db.execute(select(MatchAllocation).where(
         MatchAllocation.run_id == g.run_id,
         MatchAllocation.transaction_id.in_(sel_l + sel_r))).scalars().first()

@@ -173,6 +173,8 @@ class NormalizedTransaction(Base):
     fee_amount: Mapped[Decimal | None] = mapped_column(MONEY)
     net_settlement_amount: Mapped[Decimal | None] = mapped_column(MONEY)
     related_reference: Mapped[str | None] = mapped_column(String(500))
+    memo: Mapped[str | None] = mapped_column(String(1000))
+    counterparty: Mapped[str | None] = mapped_column(String(500))
     source_direction_raw: Mapped[str | None] = mapped_column(String(64))
     sign_convention: Mapped[str | None] = mapped_column(String(32))
     normalization_evidence: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)

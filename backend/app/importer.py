@@ -295,6 +295,16 @@ def validate_and_normalize_preview(row: dict, cfg: dict, scales: dict | None = N
                 str(amount_text), currency, decimal_sep=dec_sep, thousands_sep=thou_sep, scales=scales)
             amount, normalization_evidence = canonicalize_sign(
                 source_amount, cfg, ttype_early, direction_raw, amount_text=str(amount_text))
+            # Sign/type safety (staging): a mapped refund/avoir/credit_note row
+            # with a POSITIVE signed amount under SIGNED_AS_PROVIDED is almost
+            # certainly a wrong sign. Flag it instead of silently treating it as
+            # a positive payment — never coerce the sign.
+            convention_early = str(cfg.get("sign_convention") or "SIGNED_AS_PROVIDED").upper()
+            if ttype_early == "refund" and convention_early == "SIGNED_AS_PROVIDED" and amount > 0:
+                errors.append(
+                    f"sign/type safety: type {ttype_raw_early!r} resolves to refund (avoir/credit_note) "
+                    f"but signed amount is positive ({amount}); a credit note must be negative under "
+                    f"SIGNED_AS_PROVIDED — no silent sign coercion")
         except FinancialError as e:
             errors.append(str(e))
     fee = None
@@ -323,6 +333,16 @@ def validate_and_normalize_preview(row: dict, cfg: dict, scales: dict | None = N
     if len(ext_ref) > 500:
         errors.append("external_reference too long")
     related = get("related_reference")
+    desc_raw = get("description")
+    if desc_raw is None or str(desc_raw).strip() == "":
+        desc_raw = get("memo")
+    memo = str(desc_raw).strip() if desc_raw is not None and str(desc_raw).strip() else None
+    if memo and len(memo) > 1000:
+        errors.append("description/memo too long (max 1000)")
+    cp_raw = get("counterparty")
+    counterparty = str(cp_raw).strip() if cp_raw is not None and str(cp_raw).strip() else None
+    if counterparty and len(counterparty) > 500:
+        errors.append("counterparty too long (max 500)")
     normalized = None
     if not errors and amount is not None and txn_at is not None and currency:
         direction = "credit" if amount >= 0 else "debit"
@@ -335,6 +355,8 @@ def validate_and_normalize_preview(row: dict, cfg: dict, scales: dict | None = N
             "transaction_at": txn_at,
             "fee_amount": fee,
             "related_reference": str(related).strip() if related and str(related).strip() else None,
+            "memo": memo,
+            "counterparty": counterparty,
             "original_amount_text": str(amount_text),
             "source_direction_raw": str(direction_raw)[:64] if direction_raw is not None else None,
             "sign_convention": str(cfg.get("sign_convention") or "SIGNED_AS_PROVIDED").upper(),
@@ -384,6 +406,8 @@ def commit_batch(db, batch: ImportBatch, actor_id: str) -> int:
             sign_convention=norm.get("sign_convention"),
             normalization_evidence=norm.get("normalization_evidence") or {},
             related_reference=norm["related_reference"],
+            memo=norm.get("memo"),
+            counterparty=norm.get("counterparty"),
             refund_reference=norm["related_reference"] if norm["transaction_type"] == "refund" else None,
             reversal_reference=norm["related_reference"] if norm["transaction_type"] == "reversal" else None,
             duplicate_candidate=rec.duplicate_candidate,

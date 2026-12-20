@@ -47,14 +47,16 @@ labelled SYNTHETIC DEMO DATA.)
   - fee → `Frais`
   - related ref → `Réf. liée`
   - currency / direction → leave empty
-- (`Libellé` is unmapped, kept as evidence.)
+- description / memo → `Libellé` (optional — lets the matcher find invoice references inside bank memos)
+- (`Libellé` without a mapping is still kept as raw evidence.)
 
 ## 4. Import
 **Import Batches** → select profile + account, upload the file, **Rows** → check all rows valid,
 then **Commit valid rows**. Do it for both files (order doesn't matter).
 
 ## 5. Rule + run
-**Rules** → create rule `facture-demo`, version 1, date tolerance **3**.
+**Rules** → create rule `facture-demo`, version 1, date tolerance **3**, fee tolerance **0.00**.
+For these sample files tick **Allow unscoped exact-sum fallback (low confidence, unlinked; opt-in)** — the grouped transfer `VIR-GROUPE-0328` carries no invoice reference or counterparty; on real exports prefer reference/memo and counterparty scoping (then leave the fallback off).
 **Runs & Matches** → Left = Factures clients batch, Right = Banque batch → **Run reconciliation**.
 
 ## 6. Expected result (check this before the video)

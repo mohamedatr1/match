@@ -414,6 +414,7 @@ function Sources({ fail, ok }: any) {
   const [mapCurrency, setMapCurrency] = useState("currency"); const [mapType, setMapType] = useState("type");
   const [mapDate, setMapDate] = useState("date"); const [mapFee, setMapFee] = useState("fee");
   const [mapRelated, setMapRelated] = useState("related_ref"); const [mapDirection, setMapDirection] = useState("direction");
+  const [mapMemo, setMapMemo] = useState(""); const [mapCounterparty, setMapCounterparty] = useState("");
   const [signMapping, setSignMapping] = useState("payment=1, settlement=1, refund=-1, reversal=-1, chargeback=-1");
   const load = async () => {
     const a = await loadOrFail(fail, () => api.get("/api/v1/accounts")); if (a) setAccounts(a);
@@ -426,6 +427,7 @@ function Sources({ fail, ok }: any) {
     setDecSep("."); setThouSep(","); setCsvDelim(","); setEncoding("utf-8");
     setMapRef("reference"); setMapAmount("amount"); setMapCurrency("currency"); setMapType("type");
     setMapDate("date"); setMapFee("fee"); setMapRelated("related_ref"); setMapDirection("direction");
+    setMapMemo(""); setMapCounterparty("");
     setSignMapping("payment=1, settlement=1, refund=-1, reversal=-1, chargeback=-1");
   };
   const startEditProfile = (p: any) => {
@@ -441,6 +443,7 @@ function Sources({ fail, ok }: any) {
     setMapRef(m.external_reference || ""); setMapAmount(m.amount || ""); setMapCurrency(m.currency || "");
     setMapType(m.transaction_type || ""); setMapDate(m.transaction_date || "");
     setMapFee(m.fee_amount || ""); setMapRelated(m.related_reference || ""); setMapDirection(m.direction || "");
+    setMapMemo(m.description || m.memo || ""); setMapCounterparty(m.counterparty || "");
     const sm = c.source_sign_mapping || {};
     setSignMapping(Object.keys(sm).length
       ? Object.entries(sm).map(([k, v]) => `${k}=${v}`).join(", ")
@@ -465,6 +468,7 @@ function Sources({ fail, ok }: any) {
     put("external_reference", mapRef); put("amount", mapAmount); put("currency", mapCurrency);
     put("transaction_type", mapType); put("transaction_date", mapDate); put("fee_amount", mapFee);
     put("related_reference", mapRelated); put("direction", mapDirection);
+    put("description", mapMemo); put("counterparty", mapCounterparty);
     const cfg: any = {
       column_mapping: mapping, date_format: dateFormat.trim() || "%Y-%m-%d",
       decimal_separator: decSep, thousands_separator: thouSep === "(none)" ? "" : thouSep,
@@ -521,7 +525,7 @@ function Sources({ fail, ok }: any) {
   const cfgSummary = (c: any) => {
     if (!c) return "—";
     const m = c.column_mapping || {};
-    return `ref=${m.external_reference || "—"} · amount=${m.amount || "—"} · cur=${m.currency || c.default_currency || "—"} · date=${m.transaction_date || "—"} (${c.date_format || "%Y-%m-%d"}) · dec "${c.decimal_separator ?? "."}" thou "${c.thousands_separator ?? ","}" · delim "${c.csv_delimiter === "\\t" ? "tab" : (c.csv_delimiter ?? ",")}" · ${c.encoding || "utf-8"} · ${c.sign_convention || "SIGNED_AS_PROVIDED"}`;
+    return `ref=${m.external_reference || "—"} · amount=${m.amount || "—"} · cur=${m.currency || c.default_currency || "—"} · date=${m.transaction_date || "—"} (${c.date_format || "%Y-%m-%d"}) · dec "${c.decimal_separator ?? "."}" thou "${c.thousands_separator ?? ","}" · delim "${c.csv_delimiter === "\\t" ? "tab" : (c.csv_delimiter ?? ",")}" · ${c.encoding || "utf-8"} · ${c.sign_convention || "SIGNED_AS_PROVIDED"}` + (m.description || m.memo ? ` · memo=${m.description || m.memo}` : "") + (m.counterparty ? ` · counterparty=${m.counterparty}` : "");
   };
   return (<>
     <h1>Data Sources &amp; Import Profiles</h1>
@@ -617,6 +621,10 @@ function Sources({ fail, ok }: any) {
               <div style={{ flex: 1 }}><label className="fl" htmlFor="mdir">Column → direction (credit/debit)</label><input id="mdir" value={mapDirection} onChange={(e) => setMapDirection(e.target.value)} style={{ width: "100%" }} /></div>
               <div style={{ flex: 1 }}><label className="fl" htmlFor="mtd">Type default if no type column</label><input id="mtd" disabled value="payment" style={{ width: "100%" }} /></div>
             </div>
+            <div className="row">
+              <div style={{ flex: 1 }}><label className="fl" htmlFor="mmemo">Column → description / memo (e.g. libellé)</label><input id="mmemo" value={mapMemo} onChange={(e) => setMapMemo(e.target.value)} style={{ width: "100%" }} placeholder="optional — used to find invoice refs in bank memos" /></div>
+              <div style={{ flex: 1 }}><label className="fl" htmlFor="mcp">Column → counterparty (client)</label><input id="mcp" value={mapCounterparty} onChange={(e) => setMapCounterparty(e.target.value)} style={{ width: "100%" }} placeholder="optional — enables counterparty grouping" /></div>
+            </div>
             <p className="small muted">Common types: payment, settlement, payout, bank_credit, bank_debit, refund, reversal, chargeback, fee. Aliases: invoice/facture → payment, avoir/credit_note → refund.</p>
           </div>
         </div>
@@ -705,23 +713,42 @@ function Transactions({ fail }: any) {
       <p className="evidence">Sign convention: {detail.sign_convention || "SIGNED_AS_PROVIDED"} · Source direction: {detail.source_direction_raw || "— (from amount sign)"}</p>
       <p className="evidence">Normalization: {fmtEv(detail.normalization_evidence)}</p>
       <p className="evidence">Original evidence: {fmtEv(detail.source_record?.raw)} (row {detail.source_record?.row_number})</p>
-      <p className="evidence">Related reference: {detail.related_reference || "—"} · Original amount text: <span className="mono">{detail.original_amount_text}</span></p></div>}
+      <p className="evidence">Related reference: {detail.related_reference || "—"} · Description/memo: {detail.memo || "—"} · Counterparty: {detail.counterparty || "—"} · Original amount text: <span className="mono">{detail.original_amount_text}</span></p></div>}
   </>);
 }
 
 function Rules({ fail, ok }: any) {
   const [rules, setRules] = useState<any[]>([]); const [name, setName] = useState(""); const [tol, setTol] = useState("3");
+  const [feeTol, setFeeTol] = useState("0.00"); const [allowUnscoped, setAllowUnscoped] = useState(false);
+  const [refNorm, setRefNorm] = useState("trim");
   const load = async () => { const r = await loadOrFail(fail, () => api.get("/api/v1/rules")); if (r) setRules(r); };
   useEffect(() => { load(); }, []); // eslint-disable-line
   return (<>
     <h1>Reconciliation Rules</h1>
     <div className="card"><form onSubmit={async (e) => { e.preventDefault();
       const version = rules.filter((r) => r.name === name).length + 1;
-      const r = await loadOrFail(fail, () => api.post("/api/v1/rules", { name, version, config: { date_tolerance_days: Number(tol), auto_confirm_exact: true, max_group_size: 4, candidate_search_limit: 20000 } }));
+      const r = await loadOrFail(fail, () => api.post("/api/v1/rules", { name, version, config: {
+        date_tolerance_days: Number(tol), fee_tolerance_amount: feeTol.trim() || "0.00",
+        reference_normalization: refNorm,
+        allow_unscoped_exact_sum: allowUnscoped, auto_confirm_exact: true, max_group_size: 4,
+        candidate_search_limit: 20000 } }));
       if (r) { ok(`Rule ${name} v${version} created.`); load(); } }}>
       <div className="row"><input required placeholder="Rule name" value={name} onChange={(e) => setName(e.target.value)} aria-label="Rule name" />
         <label htmlFor="tol" className="muted">Date tolerance (days)</label><input id="tol" type="number" min={0} value={tol} onChange={(e) => setTol(e.target.value)} style={{ width: 80 }} />
-        <button className="primary">Create version</button></div></form>
+        <label htmlFor="feetol" className="muted">Fee tolerance (amount)</label><input id="feetol" inputMode="decimal" value={feeTol} onChange={(e) => setFeeTol(e.target.value)} aria-label="Fee tolerance amount" style={{ width: 90 }} placeholder="0.00" />
+        <label htmlFor="refnorm" className="muted">Reference normalization</label>
+        <select id="refnorm" value={refNorm} onChange={(e) => setRefNorm(e.target.value)} aria-label="Reference normalization">
+          <option value="trim">trim</option>
+          <option value="trim_case">trim + uppercase</option>
+          <option value="strip_separators">uppercase + strip separators</option>
+          <option value="trim_case_strip_separators">trim + uppercase + strip separators</option>
+        </select>
+        <button className="primary">Create version</button></div>
+      <div className="row" style={{ marginTop: 8 }}>
+        <label className="row" style={{ display: "flex", gap: 6 }}>
+          <input type="checkbox" checked={allowUnscoped} onChange={(e) => setAllowUnscoped(e.target.checked)} aria-label="Allow unscoped exact-sum fallback" />
+          Allow unscoped exact-sum fallback (low confidence, unlinked; opt-in)</label>
+      </div></form>
       <table style={{ marginTop: 12 }}><thead><tr><th>Name</th><th>Version</th><th>Config</th></tr></thead>
         <tbody>{rules.map((r) => <tr key={r.id}><td>{r.name}</td><td>v{r.version}</td><td className="evidence">{fmtEv(r.config)}</td></tr>)}</tbody></table>
     </div></>);
@@ -746,6 +773,8 @@ function Runs({ fail, ok }: any) {
   const toggleSel = (gid: string, tid: string) =>
     setSelMap((prev) => { const cur = prev[gid] || []; return { ...prev, [gid]: cur.includes(tid) ? cur.filter((x) => x !== tid) : [...cur, tid] }; });
   const toggle = (setter: any, arr: string[], id: string) => setter(arr.includes(id) ? arr.filter((x) => x !== id) : [...arr, id]);
+  const leftGroups = (status: string) => new Set(matches.filter((m) => m.status === status
+    && (m.members || []).some((x: any) => x.side === "left")).map((m) => m.id)).size;
   const committed = batches;
   return (<>
     <h1>Runs &amp; Matches</h1>
@@ -780,7 +809,7 @@ function Runs({ fail, ok }: any) {
       <p className="small muted">Left {sel.control_totals?.left_totals_by_currency ? fmtEv(sel.control_totals.left_totals_by_currency) : "—"} · Right {sel.control_totals?.right_totals_by_currency ? fmtEv(sel.control_totals.right_totals_by_currency) : "—"}</p>
       {sel.control_totals && sel.control_totals.confirmed_left_count !== undefined && (
         <p className="small muted" style={{ marginTop: 2 }}>
-          Left: {sel.control_totals.confirmed_left_count} confirmed · {sel.control_totals.pending_left_count} pending · {sel.control_totals.ambiguous_left_count} ambiguous · {sel.control_totals.unmatched_left_count} unmatched
+          Left: {sel.control_totals.confirmed_left_count} confirmed txns ({leftGroups("CONFIRMED")} groups) · {sel.control_totals.pending_left_count} pending txns ({leftGroups("SUGGESTED")} groups) · {sel.control_totals.ambiguous_left_count} ambiguous txns ({leftGroups("AMBIGUOUS")} groups) · {sel.control_totals.unmatched_left_count} unmatched
         </p>
       )}
       <table><thead><tr><th>Classification</th><th>Status</th><th>Cur</th><th className="num">Left</th><th className="num">Right</th><th className="num">Fee</th><th>Evidence</th><th>Decision</th></tr></thead>

@@ -1,0 +1,12 @@
+reference;date_facture;client;libelle;montant
+FAC-2026-101;02/12/2026;SARL Horizon Tech;Prestation conseil cloud;5 000,00
+FAC-2026-102;03/12/2026;SPA El Bahia Logistique;Abonnement mensuel plateforme;4 250,50
+FAC-2026-103;04/12/2026;EURL Djurdjura Distribution;Licence annuelle utilisateur;3 120,75
+FAC-2026-104;05/12/2026;SARL Mitidja Pharma;Déploiement module gestion;4 000,00
+FAC-2026-105;06/12/2026;SARL Atlas Services;Paramétrage facturation;1 800,00
+FAC-2026-106;06/12/2026;SARL Atlas Services;Support technique prioritaire;1 200,00
+FAC-2026-107;08/12/2026;SPA Numidia Telecom;Avoir remboursement formation;3 200,00
+FAC-2026-108;10/12/2026;SARL Casbah Digital;Maintenance corrective;2 400,00
+FAC-2026-109;12/12/2026;EURL Soummam Agro;Audit flux documentaires;3 150,00
+FAC-2026-110;14/12/2026;SPA Chréa Industrie;Intégration API comptable;2 949,00
+FAC-2026-111;16/12/2026;SARL Ziban Trading;Automatisation rapports;2 200,00

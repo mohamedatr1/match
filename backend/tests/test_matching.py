@@ -4,13 +4,13 @@ from conftest import make_user, setup_account_profile, upload_csv, commit_import
 HEADER = "reference,amount,currency,type,date,fee,related_ref\n"
 
 
-def _scenario(client, owner, left_csv, right_csv, tag):
+def _scenario(client, owner, left_csv, right_csv, tag, rule_cfg=None):
     la, lp = setup_account_profile(client, owner, f"L{tag}")
     ra, rp = setup_account_profile(client, owner, f"R{tag}")
     lb = upload_csv(client, owner, lp, la, HEADER + left_csv).json()["id"]
     rb = upload_csv(client, owner, rp, ra, HEADER + right_csv).json()["id"]
     commit_import(client, owner, lb); commit_import(client, owner, rb)
-    rule = client.post("/api/v1/rules", json={"name": f"rule-{tag}", "version": 1, "config": {}},
+    rule = client.post("/api/v1/rules", json={"name": f"rule-{tag}", "version": 1, "config": rule_cfg or {}},
                        headers=owner["headers"]).json()
     run = client.post("/api/v1/runs", json={"rule_id": rule["id"], "left_batch_ids": [lb],
                                             "right_batch_ids": [rb]}, headers=owner["headers"])
@@ -66,12 +66,14 @@ def test_partial_1n_and_aggregated_n1(client, owner):
     run = _scenario(client, owner, left, right, "T5")
     ms = _matches(client, owner, run["id"])
     assert any(m["classification"] == "PARTIAL_SETTLEMENT_1_N" and m["status"] == "SUGGESTED" for m in ms), ms
-    # N:1 reverse scenario
+    # N:1 reverse scenario (no shared ref/counterparty -> requires opt-in unscoped fallback)
     left2 = "N1,30.00,USD,payment,2026-01-05,,\nN2,70.00,USD,payment,2026-01-05,,\n"
     right2 = "NG1,100.00,USD,settlement,2026-01-06,,\n"
-    run2 = _scenario(client, owner, left2, right2, "T6")
+    run2 = _scenario(client, owner, left2, right2, "T6", {"allow_unscoped_exact_sum": True})
     ms2 = _matches(client, owner, run2["id"])
-    assert any(m["classification"] == "AGGREGATED_SETTLEMENT_N_1" for m in ms2), ms2
+    agg = [m for m in ms2 if m["classification"] == "AGGREGATED_SETTLEMENT_N_1"]
+    assert agg and agg[0]["evidence"].get("confidence") == "low", ms2
+    assert agg[0]["evidence"].get("requires_human_confirmation") is True
 
 
 def test_refund_and_reversal_linkage(client, owner):

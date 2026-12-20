@@ -50,7 +50,8 @@ def test_facture_demo_scenario_end_to_end(client, owner):
         assert up.json()["invalid_rows"] == 0
         ids[key] = up.json()["id"]
         commit_import(client, owner, ids[key])
-    rule = client.post("/api/v1/rules", json={"name": f"facture-demo-{sfx}", "version": 1, "config": {}}, headers=H).json()
+    rule = client.post("/api/v1/rules", json={"name": f"facture-demo-{sfx}", "version": 1,
+                                              "config": {"allow_unscoped_exact_sum": True}}, headers=H).json()
     run = client.post("/api/v1/runs", json={"rule_id": rule["id"], "left_batch_ids": [ids["fact"]],
                                             "right_batch_ids": [ids["bank"]]}, headers=H)
     assert run.status_code == 201, run.text
