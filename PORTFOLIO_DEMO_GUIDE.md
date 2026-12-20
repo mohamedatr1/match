@@ -38,12 +38,18 @@ cd backend; ..\.venv\Scripts\python -m app.demo_seed --reset
 7. **Audit History** — hash-chained events; click **Verify audit chain**.
 8. **Reports** — export a run CSV (formula-injection escaped).
 
+## Pre-video test files (facture scenario)
+See `samples/FACTURE_TEST_GUIDE.md` for a ready pair of French-format files
+(`samples/demo_factures_clients.csv` + `samples/demo_releve_bancaire.csv`), the exact profile
+settings, expected classifications (exact, fee-adjusted, 1:N partial, N:1 aggregated, refund-linked,
+ambiguous) and the expected control totals. The test is on an isolated DB; nothing is written to the demo workspace.
+
 ## Talking points (evidence over claims)
 - “USD 10 cannot confirm against USD 20 of alternatives — the server demands an explicit selected allocation and rebalances from persisted amounts.”
 - “Sign conventions are explicit per source: provider payouts, bank credits/debits normalize to one canonical direction before matching; opposite-direction records can never fee-match.”
 - “Control totals conserve: every transaction is in exactly one category, per currency.”
 - “Workers are fenced: a stale worker cannot overwrite a newer result.”
-- “Run `scripts/run_acceptance.ps1` — 91 tests on SQLite + PostgreSQL, WAL PITR drill, browser smoke.”
+- “Run `scripts/run_acceptance.ps1` — 92 tests on SQLite + PostgreSQL, WAL PITR drill, browser smoke.”
 
 ## Honest boundaries to state
 Single-node controlled deployment is the supported baseline. SSO/multi-host/internet-facing

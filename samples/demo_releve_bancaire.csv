@@ -1,0 +1,11 @@
+﻿Référence;Date opération;Libellé;Montant;Type;Frais;Réf. liée
+FAC-2026-001;17/03/2026;Virement Client Alpha;"12 500,00";bank_credit;;
+FAC-2026-002;18/03/2026;Virement Client Beta (net de frais);"4 220,50";bank_credit;"30,00";FAC-2026-002
+VIR-2503;19/03/2026;Virement Client Gamma;"1 800,00";bank_credit;;
+FAC-2026-004;22/03/2026;Virement 1/2 Client Delta;"1 000,00";bank_credit;;
+FAC-2026-004;23/03/2026;Virement 2/2 Client Delta;"2 000,00";bank_credit;;
+FAC-2026-006;22/03/2026;Virement Client Zeta;"2 400,00";bank_credit;;
+FAC-2026-006;23/03/2026;Virement Client Zeta;"2 400,00";bank_credit;;
+VIR-GROUPE-0328;24/03/2026;Virement groupé Epsilon + Eta;"1 620,25";bank_credit;;
+AV-2026-010;28/03/2026;Avoir Client Kappa;"-3 200,00";Avoir;;FAC-2026-010
+COMM-0326;31/03/2026;Commissions bancaires;"-45,00";bank_debit;;

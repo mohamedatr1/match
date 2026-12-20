@@ -1237,16 +1237,27 @@ def confirm_match(group_id: str, body: dict, db: Session = Depends(get_db), user
     currencies = {t.currency for t in left_txns + right_txns}
     if currencies != {g.currency}:
         raise HTTPException(422, f"selected currency {sorted(currencies)} does not match group currency {g.currency}")
-    for lt in left_txns:
-        for rt in right_txns:
-            if not _types_compatible(lt.transaction_type, rt.transaction_type):
-                raise HTTPException(422, f"incompatible types {lt.transaction_type} vs {rt.transaction_type}")
+    # Refund/reversal/chargeback-linked groups pair the ORIGINAL payment with its
+    # inverse record: the settlement side must be a refund-type record and the
+    # validated equation is left_sum + right_sum == 0 (exact opposite effect),
+    # not type-matrix compatibility or same-sign equality.
+    refund_linked = g.classification in ("REFUND_LINKED", "REVERSAL_LINKED", "CHARGEBACK_LINKED")
+    if refund_linked:
+        if not all(t.transaction_type in ("refund", "reversal", "chargeback") for t in right_txns):
+            raise HTTPException(422, "refund/reversal-linked groups require refund, reversal or chargeback transactions on the settlement side")
+    else:
+        for lt in left_txns:
+            for rt in right_txns:
+                if not _types_compatible(lt.transaction_type, rt.transaction_type):
+                    raise HTTPException(422, f"incompatible types {lt.transaction_type} vs {rt.transaction_type}")
     with _lc(_FC):
         left_sum = sum((t.signed_amount for t in left_txns), Decimal(0))
         right_sum = sum((t.signed_amount for t in right_txns), Decimal(0))
         fees = sum(((t.fee_amount or Decimal(0)) for t in left_txns + right_txns), Decimal(0))
     balanced = left_sum == right_sum or (fees > 0 and (left_sum >= 0) == (right_sum >= 0)
                                          and abs(left_sum) == abs(right_sum) + fees)
+    if not balanced and refund_linked:
+        balanced = (left_sum + right_sum == 0)
     if not balanced:
         raise HTTPException(422, f"unbalanced selection: left={left_sum} right={right_sum} fees={fees} ({g.currency})")
     existing = db.execute(select(MatchAllocation).where(

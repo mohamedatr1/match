@@ -1,0 +1,12 @@
+﻿N° Facture;Date facture;Client;Montant TTC;Type;Réf. liée
+FAC-2026-001;15/03/2026;Client Alpha;"12 500,00";Facture;
+FAC-2026-002;16/03/2026;Client Beta;"4 250,50";Facture;
+FAC-2026-003;17/03/2026;Client Gamma;"1 800,00";Facture;
+FAC-2026-004;18/03/2026;Client Delta;"3 000,00";Facture;
+FAC-2026-005;19/03/2026;Client Epsilon;"980,25";Facture;
+FAC-2026-006;20/03/2026;Client Zeta;"2 400,00";Facture;
+FAC-2026-007;21/03/2026;Client Eta;"640,00";Facture;
+FAC-2026-010;22/03/2026;Client Kappa;"3 200,00";Facture;
+AV-2026-001;25/03/2026;Client Beta;"-4 250,50";Avoir;FAC-2026-002
+FAC-2026-008;26/03/2026;Client Theta;"7 500,00";Facture;
+FAC-2026-009;27/03/2026;Client Iota;"1 250,00";Facture;

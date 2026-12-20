@@ -103,6 +103,45 @@ def test_semicolon_cp1252_french_csv_profile(client, owner):
     assert bad.status_code == 422, bad.text
 
 
+def test_refund_linked_suggestion_confirms_with_exact_inverse(client, owner):
+    """Invoice +3200 vs bank 'Avoir' (refund) -3200 linked by reference:
+    engine suggests REFUND_LINKED; confirming must validate the inverse-effect
+    equation (left + right == 0) and release a confirmed allocation pair."""
+    sfx = _suffix()
+    la, lp = setup_account_profile(client, owner, f"RL-L{sfx}")
+    ra, rp = setup_account_profile(client, owner, f"RL-R{sfx}")
+    lb = upload_csv(client, owner, lp, la, HEADER + f"FAC-{sfx},3200.00,EUR,payment,2026-03-22,,\n").json()["id"]
+    rb = upload_csv(client, owner, rp, ra, HEADER + f"AV-{sfx},-3200.00,EUR,refund,2026-03-28,,FAC-{sfx}\n").json()["id"]
+    commit_import(client, owner, lb); commit_import(client, owner, rb)
+    rule = client.post("/api/v1/rules", json={"name": f"rl-{sfx}", "version": 1, "config": {}},
+                       headers=owner["headers"]).json()
+    run = client.post("/api/v1/runs", json={"rule_id": rule["id"], "left_batch_ids": [lb], "right_batch_ids": [rb]},
+                      headers=owner["headers"]).json()
+    ms = client.get(f"/api/v1/runs/{run['id']}/matches?size=200", headers=owner["headers"]).json()["items"]
+    g = [m for m in ms if m["classification"] == "REFUND_LINKED"]
+    assert g and g[0]["status"] == "SUGGESTED", ms
+    from conftest import make_user
+    reviewer = make_user(client, owner, f"rl-rev-{sfx}@test.local", "reviewer")
+    r = client.post(f"/api/v1/matches/{g[0]['id']}/confirm", json={"reason": "credit note verified"}, headers=reviewer["headers"])
+    assert r.status_code == 200, r.text
+    ct = client.get(f"/api/v1/runs/{run['id']}", headers=owner["headers"]).json()["control_totals"]
+    assert ct["confirmed_left_count"] == 1 and ct["confirmed_right_count"] == 1
+    assert ct["confirmed_left_amounts_by_currency"] == {"EUR": "3200.00"}
+    assert ct["confirmed_right_amounts_by_currency"] == {"EUR": "-3200.00"}
+    # a mismatched selection on a non-linked suggestion must still be rejected
+    la2, lp2 = setup_account_profile(client, owner, f"RL-L2{sfx}")
+    ra2, rp2 = setup_account_profile(client, owner, f"RL-R2{sfx}")
+    lb2 = upload_csv(client, owner, lp2, la2, HEADER + f"X-{sfx},100.00,EUR,payment,2026-03-22,,\n").json()["id"]
+    rb2 = upload_csv(client, owner, rp2, ra2, HEADER + f"X-{sfx},-100.00,EUR,bank_credit,2026-03-22,,\n").json()["id"]
+    commit_import(client, owner, lb2); commit_import(client, owner, rb2)
+    rule2 = client.post("/api/v1/rules", json={"name": f"rl2-{sfx}", "version": 1, "config": {}},
+                        headers=owner["headers"]).json()
+    run2 = client.post("/api/v1/runs", json={"rule_id": rule2["id"], "left_batch_ids": [lb2], "right_batch_ids": [rb2]},
+                       headers=owner["headers"]).json()
+    ct2 = run2["control_totals"]
+    assert ct2["confirmed_left_count"] == 0  # opposite sign -> never an exact match
+
+
 def test_invoice_payment_matches_bank_credit(client, owner):
     sfx = _suffix()
     la, lp = setup_account_profile(client, owner, f"InvL {sfx}")
