@@ -17,3 +17,5 @@ audit-anchors.jsonl
 backups/
 .tools/
 .pgprod*
+.vercel
+.env*
