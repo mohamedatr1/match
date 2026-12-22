@@ -5,7 +5,7 @@ export const clearToken = () => localStorage.removeItem(TOKEN_KEY);
 
 export class ApiUnreachableError extends Error {
   constructor() {
-    super("Cannot reach the Match API server. Start the services first (scripts\\start.ps1), then retry.");
+    super("Cannot reach the Match server. Check your connection and try again.");
   }
 }
 

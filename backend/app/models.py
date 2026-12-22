@@ -4,7 +4,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
-from sqlalchemy import (Boolean, DateTime, ForeignKey, Integer, JSON, Numeric,
+from sqlalchemy import (Boolean, DateTime, ForeignKey, Integer, JSON, LargeBinary, Numeric,
                         String, Text, UniqueConstraint, CheckConstraint, Index)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from .database import Base
@@ -120,6 +120,10 @@ class ImportBatch(Base):
     committed_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
     original_filename: Mapped[str] = mapped_column(String(500), nullable=False)
     stored_path: Mapped[str] = mapped_column(String(1000), nullable=False)
+    # Original uploaded bytes stored in the database when no writable local
+    # filesystem is available (e.g. serverless deployment). Deferred so normal
+    # batch queries never load file content.
+    original_bytes: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True, deferred=True)
     checksum: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     file_type: Mapped[str] = mapped_column(String(16), nullable=False)  # csv|xlsx
     status: Mapped[str] = mapped_column(String(24), default="STAGED", nullable=False, index=True)
@@ -370,6 +374,20 @@ class AuditEvent(Base):
     prev_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     event_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class AuditAnchor(Base):
+    """Tamper-evident anchor records (chain persisted in the database so they
+    work on serverless deployments without a writable filesystem)."""
+    __tablename__ = "audit_anchors"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), nullable=False, index=True)
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    head_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    prev_anchor_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    anchor_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    anchored_at: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 

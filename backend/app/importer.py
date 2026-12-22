@@ -365,14 +365,32 @@ def validate_and_normalize_preview(row: dict, cfg: dict, scales: dict | None = N
     return normalized, errors
 
 
-def store_original(org_id: str, batch_id: str, filename: str, data: bytes) -> Path:
+def store_original(org_id: str, batch_id: str, filename: str, data: bytes,
+                   batch=None) -> str:
+    """Persist the original uploaded bytes as audit evidence.
+
+    Local/self-hosted: writes to MATCH_STORAGE_DIR. Production serverless
+    (MATCH_STORAGE_BACKEND=db, or Vercel, or unwritable filesystem): stores the
+    exact bytes on the ImportBatch row and records a db:// evidence path.
+    """
     safe_name = Path(filename or "upload").name.replace("..", "_")
     ext = Path(safe_name).suffix.lower()
-    dest_dir = STORAGE_DIR / org_id / batch_id
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / f"original{ext}"
-    dest.write_bytes(data)
-    return dest
+    backend = os.environ.get("MATCH_STORAGE_BACKEND", "").strip().lower()
+    use_db = backend == "db" or bool(os.environ.get("VERCEL"))
+    if use_db and batch is not None:
+        batch.original_bytes = data
+        return f"db://imports/{batch_id}/original{ext}"
+    try:
+        dest_dir = STORAGE_DIR / org_id / batch_id
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / f"original{ext}"
+        dest.write_bytes(data)
+        return str(dest)
+    except OSError:
+        if batch is not None:
+            batch.original_bytes = data
+            return f"db://imports/{batch_id}/original{ext}"
+        raise
 
 
 def commit_batch(db, batch: ImportBatch, actor_id: str) -> int:

@@ -18,7 +18,7 @@ from .financial import (CURRENCY_MINOR_UNITS, FinancialError, currency_metadata_
                         quantize_money, validate_amount_for_currency)
 from .importer import (ImportFailure, commit_batch, extract_rows, sniff_and_validate_file,
                        store_original, validate_and_normalize_preview)
-from .models import (Adjustment, ApiKey, Approval, AuditEvent, Comment, Currency,
+from .models import (Adjustment, ApiKey, Approval, AuditAnchor, AuditEvent, Comment, Currency,
                      DataSource, ExceptionCase, ExportRecord, FinancialAccount,
                      ImportBatch, ImportProfile, Job, MatchAllocation, MatchCandidate, MatchDecision,
                      MatchGroup, MatchGroupMember, NormalizedTransaction,
@@ -1105,7 +1105,7 @@ async def create_import(profile_id: str = Form(...), account_id: str = Form(...)
                         stored_path="", checksum=checksum, file_type=file_type, status="STAGED",
                         total_rows=len(rows))
     db.add(batch); db.flush()
-    path = store_original(user.org_id, batch.id, file.filename or "upload", data)
+    path = store_original(user.org_id, batch.id, file.filename or "upload", data, batch=batch)
     batch.stored_path = str(path)
     valid = invalid = dups = 0
     totals: dict[str, Decimal] = {}
@@ -1356,7 +1356,7 @@ def create_run(body: RunIn, db: Session = Depends(get_db), user: User = Depends(
                             status="RUNNING", engine_version=ENGINE_VERSION, snapshot=snapshot,
                             currency_metadata_version=currency_metadata_version(db))
     db.add(run); db.flush()
-    if body.async_mode:
+    if body.async_mode and not os.environ.get("VERCEL"):
         # Durable job: survives restarts; claimed by `python -m app.worker`.
         job = Job(org_id=user.org_id, run_id=run.id, job_type="reconciliation_run", status="QUEUED")
         db.add(job); db.flush()
@@ -1838,25 +1838,10 @@ def verify_audit(db: Session = Depends(get_db), user: User = Depends(get_current
     return verify_chain(db, user.org_id)
 
 
-def _anchor_path():
-    from pathlib import Path as _P
-    return _P(os.environ.get("AUDIT_ANCHOR_FILE", "audit-anchors.jsonl"))
-
-
-def _anchor_lines():
-    p = _anchor_path()
-    if not p.exists():
-        return []
-    out = []
-    for line in p.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            out.append(json.loads(line))
-        except Exception:
-            out.append({"_corrupt": True})
-    return out
+def _anchor_record_dict(a: AuditAnchor) -> dict:
+    return {"org_id": a.org_id, "seq": a.seq, "head_hash": a.head_hash,
+            "prev_anchor_hash": a.prev_anchor_hash, "anchor_hash": a.anchor_hash,
+            "anchored_at": a.anchored_at}
 
 
 @app.post("/api/v1/audit/anchor")
@@ -1866,43 +1851,36 @@ def create_anchor(db: Session = Depends(get_db), user: User = Depends(get_curren
                       .order_by(AuditEvent.seq.desc())).scalars().first()
     seq = head.seq if head else 0
     head_hash = head.event_hash if head else "0" * 64
-    lines = _anchor_lines()
-    prev = "0" * 64
-    for ln in reversed(lines):
-        if ln.get("anchor_hash"):
-            prev = ln["anchor_hash"]; break
+    last = db.execute(select(AuditAnchor).order_by(AuditAnchor.created_at.desc(),
+                                                   AuditAnchor.id.desc()).limit(1)).scalars().first()
+    prev = last.anchor_hash if last else "0" * 64
     ts = datetime.now(timezone.utc).isoformat()
     anchor_hash = hashlib.sha256(f"{prev}|{user.org_id}|{seq}|{head_hash}|{ts}".encode()).hexdigest()
-    record = {"org_id": user.org_id, "seq": seq, "head_hash": head_hash,
-              "prev_anchor_hash": prev, "anchor_hash": anchor_hash, "anchored_at": ts}
-    p = _anchor_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    with p.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(record) + "\n")
+    row = AuditAnchor(org_id=user.org_id, seq=seq, head_hash=head_hash,
+                      prev_anchor_hash=prev, anchor_hash=anchor_hash, anchored_at=ts)
+    db.add(row)
     append_audit(db, user.org_id, user.id, user.email, "audit.anchored", "audit", "",
                  payload={"seq": seq, "anchor_hash": anchor_hash})
     db.commit()
-    return record
+    return _anchor_record_dict(row)
 
 
 @app.get("/api/v1/audit/anchors")
 def list_anchors(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     require_role(user, ADMIN_ROLES | {"auditor"})
-    lines = _anchor_lines()
+    rows = db.execute(select(AuditAnchor).order_by(AuditAnchor.created_at.asc(),
+                                                   AuditAnchor.id.asc())).scalars().all()
     prev = "0" * 64
     chain_valid = True
     out = []
-    for ln in lines:
-        if ln.get("_corrupt"):
-            chain_valid = False
-            continue
+    for row in rows:
+        ln = _anchor_record_dict(row)
         expect = hashlib.sha256(
             f"{ln.get('prev_anchor_hash')}|{ln.get('org_id')}|{ln.get('seq')}|{ln.get('head_hash')}|{ln.get('anchored_at')}".encode()
         ).hexdigest()
         valid = bool(ln.get("prev_anchor_hash") == prev and expect == ln.get("anchor_hash"))
         chain_valid = chain_valid and valid
         if ln.get("org_id") == user.org_id:
-            # also confirm the anchored head still matches the DB event at that seq
             ev = db.execute(select(AuditEvent).where(AuditEvent.org_id == user.org_id,
                                                     AuditEvent.seq == ln.get("seq"))).scalars().first()
             db_matches = bool(ev and ev.event_hash == ln.get("head_hash")) if ln.get("seq") else ln.get("head_hash") == "0" * 64
