@@ -49,7 +49,7 @@ ambiguous) and the expected control totals. The test is on an isolated DB; nothi
 - “Sign conventions are explicit per source: provider payouts, bank credits/debits normalize to one canonical direction before matching; opposite-direction records can never fee-match.”
 - “Control totals conserve: every transaction is in exactly one category, per currency.”
 - “Workers are fenced: a stale worker cannot overwrite a newer result.”
-- “Run `scripts/run_acceptance.ps1` — 108 tests on SQLite + PostgreSQL, WAL PITR drill, browser smoke.”
+- “Run `scripts/run_acceptance.ps1` — 113 tests on SQLite + PostgreSQL, WAL PITR drill, browser smoke.”
 
 ## Honest boundaries to state
 Single-node controlled deployment is the supported baseline. SSO/multi-host/internet-facing

@@ -35,8 +35,34 @@ ADMIN_ROLES = {"owner", "admin"}
 WRITE_ROLES = ADMIN_ROLES | {"import_operator", "reconciliation_operator", "reviewer", "approver"}
 DECIDE_ROLES = ADMIN_ROLES | {"reviewer", "approver"}
 
+ENVIRONMENT_NAME = os.environ.get("ENVIRONMENT", "development")
+
+
+def docs_enabled(env_name: str | None = None, raw: str | None = None) -> bool:
+    env_name = (env_name if env_name is not None else os.environ.get("ENVIRONMENT", "development")).strip().lower()
+    if raw is None:
+        raw = os.environ.get("ENABLE_API_DOCS", "0" if env_name == "production" else "1")
+    return str(raw).strip().lower() not in ("0", "false", "no", "off")
+
+
+DOCS_ENABLED = docs_enabled(ENVIRONMENT_NAME)
+
 app = FastAPI(title="Match API", version="1.0.0",
-              description="Financial reconciliation and data-integrity platform. Exact Decimal arithmetic; deterministic matching; maker-checker approvals; hash-chained audit.")
+              description="Financial reconciliation and data-integrity platform. Exact Decimal arithmetic; deterministic matching; maker-checker approvals; hash-chained audit.",
+              docs_url="/docs" if DOCS_ENABLED else None,
+              redoc_url="/redoc" if DOCS_ENABLED else None,
+              openapi_url="/openapi.json" if DOCS_ENABLED else None)
+
+# Optional error monitoring (enabled only when SENTRY_DSN is configured).
+try:
+    _sentry_dsn = os.environ.get("SENTRY_DSN", "").strip()
+    if _sentry_dsn:
+        import sentry_sdk
+        sentry_sdk.init(dsn=_sentry_dsn, environment=ENVIRONMENT_NAME,
+                        traces_sample_rate=float(os.environ.get("SENTRY_TRACES_SAMPLE_RATE", "0") or 0),
+                        send_default_pii=False)
+except Exception as _sentry_exc:  # monitoring must never break the API
+    logging.getLogger("match").warning("Sentry init skipped: %s", _sentry_exc)
 app.add_middleware(CORSMiddleware, allow_origins=os.environ.get("CORS_ORIGINS", "http://localhost:5174").split(","),
                    allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
@@ -644,20 +670,52 @@ class PasswordResetConfirmIn(BaseModel):
 
 
 def _send_reset_email(email: str, token: str) -> None:
+    """Send the password-reset link over SMTP (STARTTLS by default, SSL optional).
+
+    Required env: SMTP_HOST. Optional: SMTP_PORT (587), SMTP_SECURITY
+    (starttls|ssl|none), SMTP_USER, SMTP_PASSWORD, SMTP_FROM, APP_BASE_URL.
+    Raises on delivery failure so callers can log it (never exposes details to
+    the requesting user, preventing account enumeration).
+    """
     import smtplib
+    import ssl as _ssl
     from email.message import EmailMessage
-    host = os.environ.get("SMTP_HOST", "")
+    host = os.environ.get("SMTP_HOST", "").strip()
     if not host:
-        return
-    base = os.environ.get("APP_BASE_URL", "http://127.0.0.1:8011").rstrip("/")
+        raise RuntimeError("email delivery is not configured (SMTP_HOST missing)")
+    port = int(os.environ.get("SMTP_PORT", "587"))
+    security = os.environ.get("SMTP_SECURITY", "starttls").strip().lower()
+    smtp_user = os.environ.get("SMTP_USER", "").strip()
+    smtp_password = os.environ.get("SMTP_PASSWORD", "")
+    base = os.environ.get("APP_BASE_URL", "http://127.0.0.1:5174").rstrip("/")
+    link = f"{base}/?reset_token={token}"
     msg = EmailMessage()
     msg["Subject"] = "Match password reset"
-    msg["From"] = os.environ.get("SMTP_FROM", "match@localhost")
+    msg["From"] = os.environ.get("SMTP_FROM", smtp_user or "match@localhost")
     msg["To"] = email
-    msg.set_content(f"Reset your Match password (valid 1 hour): {base}/api/v1/auth/password-reset/confirm\n"
-                    f"Token: {token}\nIf you did not request this, ignore this email.")
-    with smtplib.SMTP(host, int(os.environ.get("SMTP_PORT", "25")), timeout=15) as s:
-        s.send_message(msg)
+    msg.set_content(
+        "A password reset was requested for your Match account.\n\n"
+        f"Open this link (valid for 1 hour):\n{link}\n\n"
+        f"If the link does not open, paste this token on the reset screen: {token}\n\n"
+        "If you did not request this, you can ignore this email — your password stays unchanged.\n")
+    ctx = _ssl.create_default_context()
+    if security == "ssl":
+        client = smtplib.SMTP_SSL(host, port, timeout=20, context=ctx)
+    else:
+        client = smtplib.SMTP(host, port, timeout=20)
+    try:
+        if security == "starttls":
+            client.ehlo()
+            client.starttls(context=ctx)
+            client.ehlo()
+        if smtp_user:
+            client.login(smtp_user, smtp_password)
+        client.send_message(msg)
+    finally:
+        try:
+            client.quit()
+        except Exception:
+            pass
 
 
 @app.post("/api/v1/auth/password-reset/request")
@@ -708,18 +766,111 @@ class UserIn(BaseModel):
     role: str
 
 
+class UserUpdateIn(BaseModel):
+    email: str | None = None
+    role: str | None = None
+    is_active: bool | None = None
+    password: str | None = Field(default=None, min_length=10, max_length=200)
+
+
+def _active_owner_count(db: Session, org_id: str) -> int:
+    return int(db.execute(select(func.count()).select_from(User).where(
+        User.org_id == org_id, User.role == "owner", User.is_active.is_(True))).scalar() or 0)
+
+
 @app.post("/api/v1/users", status_code=201)
 def create_user(body: UserIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     require_role(user, ADMIN_ROLES)
     if body.role not in ROLES:
         raise HTTPException(422, f"invalid role {body.role}")
-    if db.execute(select(User).where(User.org_id == user.org_id, User.email == body.email.lower())).scalar_one_or_none():
+    email = body.email.strip().lower()
+    if "@" not in email:
+        raise HTTPException(422, "invalid email")
+    if db.execute(select(User).where(User.org_id == user.org_id, User.email == email)).scalar_one_or_none():
         raise HTTPException(409, "user exists in org")
-    u = User(org_id=user.org_id, email=body.email.lower(), password_hash=hash_password(body.password), role=body.role)
+    u = User(org_id=user.org_id, email=email, password_hash=hash_password(body.password), role=body.role)
     db.add(u); db.flush()
     append_audit(db, user.org_id, user.id, user.email, "user.created", "user", u.id, payload={"role": body.role})
     db.commit()
-    return {"id": u.id, "email": u.email, "role": u.role}
+    return {"id": u.id, "email": u.email, "role": u.role, "is_active": u.is_active}
+
+
+@app.patch("/api/v1/users/{user_id}")
+def update_user(user_id: str, body: UserUpdateIn, db: Session = Depends(get_db),
+                user: User = Depends(get_current_user)):
+    """Update a team member's email, role, active flag or password.
+
+    Guardrails: cannot deactivate yourself; the last active owner can never be
+    demoted or deactivated; changing password/deactivating revokes all sessions
+    (token_version bump)."""
+    require_role(user, ADMIN_ROLES)
+    target = scoped(db, User, user.org_id, user_id)
+    fields = body.model_fields_set
+    changes: dict = {}
+    new_role = target.role
+    new_active = bool(target.is_active)
+    if "email" in fields:
+        email = (body.email or "").strip().lower()
+        if "@" not in email or len(email) > 320:
+            raise HTTPException(422, "invalid email")
+        if email != target.email:
+            clash = db.execute(select(User).where(User.org_id == user.org_id, User.email == email,
+                                                  User.id != target.id)).scalar_one_or_none()
+            if clash:
+                raise HTTPException(409, "email already used by another user in this organization")
+            changes["email"] = {"from": target.email, "to": email}
+            target.email = email
+    if "role" in fields:
+        role = (body.role or "").strip()
+        if role not in ROLES:
+            raise HTTPException(422, f"invalid role {role!r}; supported: {sorted(ROLES)}")
+        new_role = role
+        if role != target.role:
+            changes["role"] = {"from": target.role, "to": role}
+    if "is_active" in fields and body.is_active is not None:
+        new_active = bool(body.is_active)
+        if new_active != bool(target.is_active):
+            changes["is_active"] = {"from": bool(target.is_active), "to": new_active}
+    if target.id == user.id and not new_active:
+        raise HTTPException(422, "you cannot deactivate your own account")
+    if target.role == "owner" and target.is_active and (new_role != "owner" or not new_active) \
+            and _active_owner_count(db, user.org_id) <= 1:
+        raise HTTPException(422, "cannot remove or demote the last active owner")
+    if new_role != target.role:
+        target.role = new_role
+    if new_active != bool(target.is_active):
+        target.is_active = new_active
+        target.token_version = int(target.token_version or 1) + 1  # revoke sessions immediately
+    if "password" in fields and body.password is not None:
+        target.password_hash = hash_password(body.password)
+        target.token_version = int(target.token_version or 1) + 1
+        changes["password"] = "reset"
+    if changes:
+        append_audit(db, user.org_id, user.id, user.email, "user.updated", "user", target.id,
+                     payload={"changes": changes})
+        db.commit()
+        db.refresh(target)
+    return {"id": target.id, "email": target.email, "role": target.role, "is_active": target.is_active}
+
+
+@app.delete("/api/v1/users/{user_id}")
+def delete_user(user_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Soft-delete (deactivate) a team member. Audit/foreign-key evidence is
+    preserved; all sessions are revoked immediately. Last active owner and
+    self-deletion are refused."""
+    require_role(user, ADMIN_ROLES)
+    target = scoped(db, User, user.org_id, user_id)
+    if target.id == user.id:
+        raise HTTPException(422, "you cannot delete your own account")
+    if target.role == "owner" and target.is_active and _active_owner_count(db, user.org_id) <= 1:
+        raise HTTPException(422, "cannot delete the last active owner")
+    if target.is_active:
+        target.is_active = False
+        target.token_version = int(target.token_version or 1) + 1
+        append_audit(db, user.org_id, user.id, user.email, "user.deleted", "user", target.id,
+                     payload={"email": target.email, "role": target.role, "soft_deleted": True})
+        db.commit()
+    return {"deleted": True, "deactivated": True, "id": target.id}
 
 
 @app.get("/api/v1/users")

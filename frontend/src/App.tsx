@@ -156,6 +156,9 @@ function Login({ onLogin }: { onLogin: (t: string) => void }) {
   const [mode, setMode] = useState<"login" | "register">("login");
   const [email, setEmail] = useState(""); const [password, setPassword] = useState("");
   const [org, setOrg] = useState(""); const [err, setErr] = useState(""); const [busy, setBusy] = useState(false);
+  const [info, setInfo] = useState("");
+  const [resetMode, setResetMode] = useState<"none" | "request" | "confirm">("none");
+  const [resetToken, setResetToken] = useState(""); const [newPw, setNewPw] = useState("");
   const [sso, setSso] = useState<{ enabled: boolean; provider_name: string } | null>(null);
   const [mfaToken, setMfaToken] = useState<string | null>(null);
   const [mfaCode, setMfaCode] = useState("");
@@ -163,10 +166,29 @@ function Login({ onLogin }: { onLogin: (t: string) => void }) {
     api.get("/api/v1/auth/sso/config").then(setSso).catch(() => {});
     const m = window.location.hash.match(/mfa=([^&]+)/);
     if (m) setMfaToken(decodeURIComponent(m[1]));
+    const params = new URLSearchParams(window.location.search);
+    const rt = params.get("reset_token");
+    if (rt) { setResetToken(rt); setResetMode("confirm"); }
   }, []);
+  function exitReset() {
+    setResetMode("none"); setResetToken(""); setNewPw(""); setErr("");
+    if (window.location.search.includes("reset_token=")) window.history.replaceState({}, "", window.location.pathname);
+  }
   async function submit(e: React.FormEvent) {
-    e.preventDefault(); setBusy(true); setErr("");
+    e.preventDefault(); setBusy(true); setErr(""); setInfo("");
     try {
+      if (resetMode === "request") {
+        await api.post("/api/v1/auth/password-reset/request", { email });
+        setResetMode("none");
+        setInfo("If an account exists for that email, a password reset link has been sent. Check your inbox.");
+        return;
+      }
+      if (resetMode === "confirm") {
+        await api.post("/api/v1/auth/password-reset/confirm", { token: resetToken, new_password: newPw });
+        exitReset(); setPassword(""); setNewPw("");
+        setInfo("Password updated. Sign in with your new password.");
+        return;
+      }
       if (mfaToken) {
         const d = await api.post("/api/v1/auth/mfa/verify",
                                  { mfa_token: mfaToken, code: mfaCode.trim() || undefined,
@@ -196,14 +218,27 @@ function Login({ onLogin }: { onLogin: (t: string) => void }) {
         </ul>
       </div>
       <div className="login-main"><form className="login-card" onSubmit={submit}>
-      <h1>{mfaToken ? "Verify authenticator" : mode === "login" ? "Sign in" : "Create organization"}</h1>
+      <h1>{mfaToken ? "Verify authenticator" : resetMode === "request" ? "Reset password" : resetMode === "confirm" ? "Choose a new password" : mode === "login" ? "Sign in" : "Create organization"}</h1>
+      {info && <div className="small" role="status" style={{ color: "var(--accent-dark)", marginBottom: 12 }}>{info}</div>}
       {err && <div className="err" role="alert">{err}</div>}
-      {mfaToken ? (<>
+      {mfaToken && (<>
         <label htmlFor="mfa">6-digit code or recovery code</label>
         <input id="mfa" required autoComplete="one-time-code" value={mfaCode} onChange={(e) => setMfaCode(e.target.value)} />
         <div style={{ marginTop: 18 }}><button className="primary" disabled={busy} style={{ width: "100%" }}>Verify</button></div>
-      </>) : (<></>)}
-      {!mfaToken && (<>
+      </>)}
+      {!mfaToken && resetMode === "request" && (<>
+        <p className="small muted">Enter your account email and we will send a reset link valid for 1 hour.</p>
+        <label htmlFor="reset-email">Email</label>
+        <input id="reset-email" type="email" required autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} />
+        <div style={{ marginTop: 18 }}><button className="primary" disabled={busy} style={{ width: "100%" }}>Send reset link</button></div>
+      </>)}
+      {!mfaToken && resetMode === "confirm" && (<>
+        <p className="small muted">Choose a new password (at least 10 characters). All existing sessions will be signed out.</p>
+        <label htmlFor="new-pw">New password</label>
+        <input id="new-pw" type="password" required minLength={10} autoComplete="new-password" value={newPw} onChange={(e) => setNewPw(e.target.value)} />
+        <div style={{ marginTop: 18 }}><button className="primary" disabled={busy} style={{ width: "100%" }}>Update password</button></div>
+      </>)}
+      {!mfaToken && resetMode === "none" && (<>
       {mode === "register" && (<><label htmlFor="org">Organization</label>
         <input id="org" required value={org} onChange={(e) => setOrg(e.target.value)} /></>)}
       <label htmlFor="email">Email</label>
@@ -219,10 +254,18 @@ function Login({ onLogin }: { onLogin: (t: string) => void }) {
         </button>
       )}
       </>)}
+      {!mfaToken && resetMode !== "none" && (
+        <p className="small muted" style={{ marginTop: 12 }}>
+          <button type="button" onClick={exitReset} style={{ border: 0, padding: 0, color: "var(--accent-dark)", background: "none", fontWeight: 600 }}>Back to sign in</button>
+        </p>
+      )}
+      {!mfaToken && resetMode === "none" && (
       <p className="small muted" style={{ marginTop: 12 }}>
-        {mode === "login" ? <>New organization? <button type="button" onClick={() => setMode("register")} style={{ border: 0, padding: 0, color: "var(--accent-dark)", background: "none", fontWeight: 600 }}>Register</button></>
+        {mode === "login" ? (<>
+          <button type="button" onClick={() => { setResetMode("request"); setInfo(""); setErr(""); }} style={{ border: 0, padding: 0, color: "var(--accent-dark)", background: "none", fontWeight: 600, marginRight: 14 }}>Forgot password?</button>
+          New organization? <button type="button" onClick={() => { setMode("register"); setInfo(""); }} style={{ border: 0, padding: 0, color: "var(--accent-dark)", background: "none", fontWeight: 600 }}>Register</button></>)
           : <>Already registered? <button type="button" onClick={() => setMode("login")} style={{ border: 0, padding: 0, color: "var(--accent-dark)", background: "none", fontWeight: 600 }}>Sign in</button></>}
-      </p>
+      </p>)}
     </form></div></div>
   );
 }
@@ -921,10 +964,28 @@ function Settings({ fail, ok }: any) {
   const [mfaSecret, setMfaSecret] = useState(""); const [mfaUri, setMfaUri] = useState("");
   const [mfaCode, setMfaCode] = useState(""); const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
   const [orgMfa, setOrgMfa] = useState(false);
+  const [editUserId, setEditUserId] = useState(""); const [editEmail, setEditEmail] = useState("");
+  const [editRole, setEditRole] = useState("reviewer"); const [editActive, setEditActive] = useState(true);
+  const [editPw, setEditPw] = useState("");
   const load = async () => { const u = await loadOrFail(fail, () => api.get("/api/v1/users")); if (u) setUsers(u);
     const m = await loadOrFail(fail, () => api.get("/api/v1/auth/me")); if (m) setMe(m);
     const o = await loadOrFail(fail, () => api.get("/api/v1/organization")); if (o) setOrgMfa(!!o.require_mfa); };
   useEffect(() => { load(); }, []); // eslint-disable-line
+  const startEditUser = (u: any) => {
+    setEditUserId(u.id); setEditEmail(u.email || ""); setEditRole(u.role || "reviewer");
+    setEditActive(!!u.is_active); setEditPw("");
+  };
+  const saveUser = async (u: any) => {
+    const body: any = { email: editEmail.trim(), role: editRole, is_active: editActive };
+    if (editPw.trim()) body.password = editPw;
+    const r = await loadOrFail(fail, () => api.patch(`/api/v1/users/${u.id}`, body));
+    if (r) { ok(`User "${r.email}" updated.`); setEditUserId(""); setEditPw(""); load(); }
+  };
+  const removeUser = async (u: any) => {
+    if (!window.confirm(`Delete access for "${u.email}"? The account is deactivated immediately, all sessions are revoked, and audit history is preserved.`)) return;
+    const r = await loadOrFail(fail, () => api.del(`/api/v1/users/${u.id}`));
+    if (r) { ok(`User "${u.email}" deleted (deactivated, sessions revoked).`); if (editUserId === u.id) setEditUserId(""); load(); }
+  };
   return (<>
     <h1>Organization &amp; Users</h1>
     {me && <div className="card"><h2 style={{ marginTop: 0 }}>Signed in as</h2><p className="evidence">{me.email} · role {me.role} · org <span className="mono">{me.org_id}</span></p></div>}
@@ -960,12 +1021,29 @@ function Settings({ fail, ok }: any) {
     <div className="card"><h2 style={{ marginTop: 0 }}>Create user (admins/owners)</h2>
       <form onSubmit={async (e) => { e.preventDefault(); const r = await loadOrFail(fail, () => api.post("/api/v1/users", { email, password: pw, role })); if (r) { ok("User created."); setEmail(""); setPw(""); load(); } }}>
         <div className="row"><input required type="email" placeholder="Email" value={email} onChange={(e) => setEmail(e.target.value)} aria-label="Email" />
-          <input required type="password" placeholder="Password (8+)" value={pw} onChange={(e) => setPw(e.target.value)} aria-label="Password" />
+          <input required type="password" placeholder="Password (10+)" minLength={10} value={pw} onChange={(e) => setPw(e.target.value)} aria-label="Password" />
           <select value={role} onChange={(e) => setRole(e.target.value)} aria-label="Role">
             {["import_operator", "reconciliation_operator", "reviewer", "approver", "auditor", "read_only", "admin"].map((r) => <option key={r}>{r}</option>)}</select>
           <button className="primary">Create user</button></div></form>
-      <table style={{ marginTop: 14 }}><thead><tr><th>Email</th><th>Role</th><th>Active</th></tr></thead>
-        <tbody>{users.map((u) => <tr key={u.id}><td>{u.email}</td><td>{u.role}</td><td>{u.is_active ? "Yes" : "No"}</td></tr>)}</tbody></table>
+      <table style={{ marginTop: 14 }}><thead><tr><th>Email</th><th>Role</th><th>Active</th><th>Actions</th></tr></thead>
+        <tbody>{users.map((u) => editUserId === u.id ? (
+          <tr key={u.id}>
+            <td><input aria-label="Edit user email" value={editEmail} onChange={(e) => setEditEmail(e.target.value)} style={{ width: "100%" }} /></td>
+            <td><select aria-label="Edit user role" value={editRole} onChange={(e) => setEditRole(e.target.value)}>
+              {["owner", "admin", "import_operator", "reconciliation_operator", "reviewer", "approver", "auditor", "read_only"].map((r) => <option key={r}>{r}</option>)}</select></td>
+            <td><label className="row" style={{ display: "flex", gap: 4 }}><input type="checkbox" checked={editActive} onChange={(e) => setEditActive(e.target.checked)} aria-label="Edit user active" /> Active</label></td>
+            <td><div className="row" style={{ gap: 6 }}>
+              <input type="password" aria-label="Edit user new password" placeholder="New password (optional)" minLength={10} value={editPw} onChange={(e) => setEditPw(e.target.value)} style={{ width: 180 }} />
+              <button className="small primary" type="button" onClick={() => saveUser(u)}>Save</button>
+              <button className="small" type="button" onClick={() => { setEditUserId(""); setEditPw(""); }}>Cancel</button></div></td>
+          </tr>
+        ) : (
+          <tr key={u.id}><td>{u.email}{me?.id === u.id ? " (you)" : ""}</td><td>{u.role}</td>
+            <td><span className={pillClass(u.is_active ? "APPROVED" : "REJECTED")}>{u.is_active ? "Active" : "Inactive"}</span></td>
+            <td><div className="row" style={{ gap: 6 }}>
+              <button className="small" type="button" aria-label={`Edit user ${u.email}`} onClick={() => startEditUser(u)}>Edit</button>
+              {me?.id !== u.id && <button className="small" type="button" aria-label={`Delete user ${u.email}`} onClick={() => removeUser(u)}>Delete</button>}</div></td></tr>
+        ))}</tbody></table>
       {users.length === 0 && <p className="muted">User listing requires an admin/owner/auditor role.</p>}
     </div></>);
 }
